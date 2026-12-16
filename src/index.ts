@@ -27,7 +27,7 @@ import type {} from '@deepseek-ai/dsh-settings'
 import type {} from '@deepseek-ai/dsh-user-questions'
 import type {} from '@deepseek-ai/dsh-llm'
 import { AUTH_API_PATH, createAuthController } from './auth.ts'
-import { DEFAULT_BASE_URL, type QoderCloudClient } from './client.ts'
+import { type QoderCloudClient } from './client.ts'
 import { CLOUD_PRESET_ID, CLOUD_PROVIDER, QoderCloudAdapter, type CloudTurnContext } from './cloud-mode.ts'
 import { pinCloudModel } from './cloud-route.ts'
 import { qoderCloudCommand } from './command.ts'
@@ -41,6 +41,7 @@ export {
   INTL_BASE_URL,
   INTL_PAT_URL,
   extractPatToken,
+  isPatToken,
   patConsoleUrl,
 } from './auth.ts'
 export { QoderCloudClient, QoderCloudError } from './client.ts'
@@ -107,7 +108,7 @@ export interface Config {
 
 export const Config: z<Config> = z.object({
   providerName: z.string().min(1).default(DEFAULT_PROVIDER_NAME),
-  baseURL: z.string().min(1).default(DEFAULT_BASE_URL),
+  baseURL: z.string().min(1),
   tokenEnv: z.string().role('credential-ref').default('QODER_PAT'),
   token: z.string().role('secret'),
   agentId: z.string().min(1).volatile(),
@@ -127,8 +128,8 @@ export const Config: z<Config> = z.object({
 }) as z<Config>
 
 /** Config after Cordis applied the schema defaults. */
-type ResolvedConfig = Required<Omit<Config, 'token' | 'agentId' | 'environmentId' | 'gitUsername'>>
-  & Pick<Config, 'token' | 'agentId' | 'environmentId' | 'gitUsername'>
+type ResolvedConfig = Required<Omit<Config, 'baseURL' | 'token' | 'agentId' | 'environmentId' | 'gitUsername'>>
+  & Pick<Config, 'baseURL' | 'token' | 'agentId' | 'environmentId' | 'gitUsername'>
 
 /** Read a volatile field whether Cordis wrapped it or a caller passed a plain value. */
 function live(value: Volatile<string | undefined> | string | undefined): string | undefined {
@@ -242,10 +243,12 @@ export function apply(ctx: Context, config: Config): void {
   if (resolved.timeoutMs > MAX_TIMER_DELAY_MS) {
     throw new Error(`qoder-cloud-agents: timeoutMs must be no greater than ${MAX_TIMER_DELAY_MS}`)
   }
-  try {
-    new URL(resolved.baseURL)
-  } catch {
-    throw new Error(`qoder-cloud-agents: baseURL is not a valid URL: ${resolved.baseURL}`)
+  if (resolved.baseURL !== undefined) {
+    try {
+      new URL(resolved.baseURL)
+    } catch {
+      throw new Error(`qoder-cloud-agents: baseURL is not a valid URL: ${resolved.baseURL}`)
+    }
   }
 
   const loaderEntryId = (ctx.fiber as { entry?: { options?: { id?: string } } }).entry?.options?.id
@@ -289,7 +292,7 @@ export function apply(ctx: Context, config: Config): void {
   const auth = createAuthController({
     ctx,
     entryId,
-    initialBaseURL: resolved.baseURL,
+    explicitBaseURL: resolved.baseURL,
     tokenEnv: resolved.tokenEnv,
     inlineToken: resolved.token,
     gitTokenEnv: resolved.gitTokenEnv,

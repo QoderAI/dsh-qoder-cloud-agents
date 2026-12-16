@@ -60,7 +60,8 @@ window.__ModuleLoader__.load({
       saveOnly: '验证并保存',
       verifying: '正在验证…',
       clipUnsupported: '当前环境不支持直接读取剪贴板，请在下方输入框按 ⌘V / Ctrl+V 粘贴',
-      clipEmpty: '剪贴板中未检测到令牌，请先前往 Qoder 生成并复制 pt-... 访问令牌',
+      clipEmpty: '剪贴板为空，请先前往 Qoder 生成并复制 pt-... 访问令牌',
+      clipNotPat: '剪贴板中未检测到 pt-... 格式的 Qoder 访问令牌；若使用其他凭证，请手动粘贴到下方输入框后点击验证',
       clipDenied: '未获得剪贴板读取权限，请在下方输入框按 ⌘V / Ctrl+V 直接粘贴',
       needCustomUrl: '请先填写自定义网关 URL',
       needToken: '请输入以 pt- 开头的 Qoder Personal Access Token',
@@ -103,6 +104,7 @@ window.__ModuleLoader__.load({
       verifying: 'Verifying…',
       clipUnsupported: 'Clipboard read is unavailable here; press ⌘V / Ctrl+V in the token input below',
       clipEmpty: 'Clipboard is empty; generate and copy a pt-… token from Qoder first',
+      clipNotPat: 'Clipboard does not contain a pt-… Qoder PAT; paste non-standard credentials manually below and submit',
       clipDenied: 'Clipboard permission was declined; press ⌘V / Ctrl+V in the token input below',
       needCustomUrl: 'Enter a custom gateway URL first',
       needToken: 'Enter a Qoder Personal Access Token (pt-…)',
@@ -154,12 +156,18 @@ window.__ModuleLoader__.load({
       document.head.appendChild(style)
     }
 
+    const PAT_SHAPE_RE = /^pt-[A-Za-z0-9._~+/=-]{12,}$/
+
+    function isPatToken(value) {
+      return typeof value === 'string' && PAT_SHAPE_RE.test(value.trim())
+    }
+
     function extractPatToken(raw) {
       const trimmed = String(raw || '').trim()
       if (!trimmed) return ''
-      const ptMatch = trimmed.match(/\b(pt-[A-Za-z0-9_-]{8,})\b/)
+      const ptMatch = trimmed.match(/(?:^|[\s'":=])(pt-[A-Za-z0-9._~+/=-]{8,})(?=$|[\s'"])/)
       if (ptMatch && ptMatch[1]) return ptMatch[1]
-      const assignMatch = trimmed.match(/^(?:export\s+)?[A-Z0-9_]+\s*=\s*(['"]?)([^\s'"]+)\1$/i)
+      const assignMatch = trimmed.match(/^(?:export\s+)?[A-Z_][A-Z0-9_]*\s*=\s*(?!=)(['"]?)([^\s'"]+)\1$/)
       if (assignMatch && assignMatch[2]) return assignMatch[2].trim()
       const bearerMatch = trimmed.match(/^Bearer\s+([^\s'"]+)$/i)
       if (bearerMatch && bearerMatch[1]) return bearerMatch[1].trim()
@@ -167,7 +175,15 @@ window.__ModuleLoader__.load({
     }
 
     function patConsoleUrl(gatewayUrl) {
-      return String(gatewayUrl || '').includes('qoder.com.cn') ? CN_PAT_URL : INTL_PAT_URL
+      if (typeof gatewayUrl === 'string') {
+        try {
+          const host = new URL(gatewayUrl).hostname.toLowerCase()
+          if (host === 'qoder.com.cn' || host.endsWith('.qoder.com.cn')) return CN_PAT_URL
+        } catch {
+          if (gatewayUrl.includes('qoder.com.cn')) return CN_PAT_URL
+        }
+      }
+      return INTL_PAT_URL
     }
 
     /** Message of a failed Remote result. */
@@ -225,12 +241,13 @@ window.__ModuleLoader__.load({
       }
     }
 
-    async function postAuthPayload(payload) {
+    async function postAuthPayload(payload, signal) {
       const res = await fetch(AUTH_ENDPOINT, {
         method: 'POST',
         credentials: 'same-origin',
         headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
         body: JSON.stringify(payload),
+        signal,
       })
       const data = await res.json().catch(() => ({}))
       if (!res.ok || !data || data.ok !== true) {
@@ -257,17 +274,24 @@ window.__ModuleLoader__.load({
       const [reveal, setReveal] = React.useState(false)
       const [busy, setBusy] = React.useState(false)
       const [modalError, setModalError] = React.useState(null)
+      const inFlightRef = React.useRef(false)
+      const mountedRef = React.useRef(true)
+      const abortRef = React.useRef(null)
 
       React.useEffect(() => {
+        mountedRef.current = true
         ensureStyles()
         const el = dialogRef.current
-        if (!el) return
-        if (typeof el.showModal === 'function' && !el.open) {
-          try { el.showModal() } catch { el.setAttribute('open', '') }
+        if (el) {
+          if (typeof el.showModal === 'function' && !el.open) {
+            try { el.showModal() } catch { el.setAttribute('open', '') }
+          }
+          if (tokenInputRef.current) tokenInputRef.current.focus()
         }
-        if (tokenInputRef.current) tokenInputRef.current.focus()
         return () => {
-          if (el.open && typeof el.close === 'function') {
+          mountedRef.current = false
+          if (abortRef.current) abortRef.current.abort()
+          if (el && el.open && typeof el.close === 'function') {
             try { el.close() } catch { /* ignore */ }
           }
         }
@@ -277,17 +301,21 @@ window.__ModuleLoader__.load({
       const consoleURL = patConsoleUrl(targetGateway || initialGateway)
       const isChinaStation = consoleURL.includes('qoder.com.cn')
 
-      const connectWithToken = async (rawPat) => {
+      const connectWithToken = async (rawPat, alreadyLocked) => {
         const cleanPat = extractPatToken(rawPat)
         if (!cleanPat) {
           setModalError(t('needToken'))
           if (tokenInputRef.current) tokenInputRef.current.focus()
           return
         }
+        if (!alreadyLocked && inFlightRef.current) return
         if (preset === 'custom' && !targetGateway) {
           setModalError(t('needCustomUrl'))
           return
         }
+        inFlightRef.current = true
+        const controller = new AbortController()
+        abortRef.current = controller
         setToken(cleanPat)
         setBusy(true)
         setModalError(null)
@@ -297,50 +325,81 @@ window.__ModuleLoader__.load({
             gitToken: gitToken.trim() || undefined,
             baseURL: targetGateway || undefined,
             autoDetectRegion: preset !== 'custom',
-          })
+          }, controller.signal)
+          if (!mountedRef.current || controller.signal.aborted) return
           await onSaved(saved)
         } catch (err) {
-          setModalError((err && err.message) || String(err))
+          if (mountedRef.current && !controller.signal.aborted) {
+            setModalError((err && err.message) || String(err))
+          }
         } finally {
-          setBusy(false)
+          if (abortRef.current === controller) abortRef.current = null
+          inFlightRef.current = false
+          if (mountedRef.current) setBusy(false)
         }
       }
 
       const handlePasteButton = async () => {
-        if (busy) return
+        if (inFlightRef.current) return
         setModalError(null)
         if (typeof navigator === 'undefined' || !navigator.clipboard || typeof navigator.clipboard.readText !== 'function') {
           setModalError(t('clipUnsupported'))
           if (tokenInputRef.current) tokenInputRef.current.focus()
           return
         }
+        inFlightRef.current = true
+        setBusy(true)
+        let handedOff = false
         try {
           const clipText = await navigator.clipboard.readText()
+          if (!mountedRef.current) return
           const clean = extractPatToken(clipText)
           if (!clean) {
             setModalError(t('clipEmpty'))
             if (tokenInputRef.current) tokenInputRef.current.focus()
             return
           }
-          await connectWithToken(clean)
+          if (!isPatToken(clean)) {
+            setModalError(t('clipNotPat'))
+            if (tokenInputRef.current) tokenInputRef.current.focus()
+            return
+          }
+          setToken(clean)
+          if (preset === 'custom' && !targetGateway) {
+            setModalError(t('needCustomUrl'))
+            return
+          }
+          handedOff = true
+          await connectWithToken(clean, true)
         } catch {
-          setModalError(t('clipDenied'))
-          if (tokenInputRef.current) tokenInputRef.current.focus()
+          if (mountedRef.current) {
+            setModalError(t('clipDenied'))
+            if (tokenInputRef.current) tokenInputRef.current.focus()
+          }
+        } finally {
+          if (!handedOff) {
+            inFlightRef.current = false
+            if (mountedRef.current) setBusy(false)
+          }
         }
       }
 
       const handleInputPaste = (e) => {
+        if (inFlightRef.current) return
+        const el = e.currentTarget
+        const replacesAll = !token.trim() || (el && el.selectionStart === 0 && el.selectionEnd === token.length)
+        if (!replacesAll) return
         const raw = (e.clipboardData && e.clipboardData.getData('text')) || ''
         const extracted = extractPatToken(raw)
         if (!extracted) return
-        if (!token.trim() && /^pt-[A-Za-z0-9_-]{12,}$/.test(extracted)) {
+        if (isPatToken(extracted)) {
           e.preventDefault()
           setModalError(null)
           setToken(extracted)
           if (!gitExpanded && (preset !== 'custom' || targetGateway)) {
-            void connectWithToken(extracted)
+            void connectWithToken(extracted, false)
           }
-        } else if (!token.trim() && extracted !== raw.trim()) {
+        } else if (extracted !== raw.trim()) {
           e.preventDefault()
           setModalError(null)
           setToken(extracted)
@@ -348,16 +407,23 @@ window.__ModuleLoader__.load({
       }
 
       const handleClear = async () => {
-        if (busy) return
+        if (inFlightRef.current) return
+        inFlightRef.current = true
+        const controller = new AbortController()
+        abortRef.current = controller
         setBusy(true)
         setModalError(null)
         try {
-          const cleared = await postAuthPayload({ action: 'clear' })
-          onCleared(cleared)
+          const cleared = await postAuthPayload({ action: 'clear' }, controller.signal)
+          if (mountedRef.current && !controller.signal.aborted) onCleared(cleared)
         } catch (err) {
-          setModalError((err && err.message) || String(err))
+          if (mountedRef.current && !controller.signal.aborted) {
+            setModalError((err && err.message) || String(err))
+          }
         } finally {
-          setBusy(false)
+          if (abortRef.current === controller) abortRef.current = null
+          inFlightRef.current = false
+          if (mountedRef.current) setBusy(false)
         }
       }
 

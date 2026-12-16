@@ -21,7 +21,8 @@ export const CN_PAT_URL = 'https://qoder.com.cn/account/integrations'
 export const AUTH_API_PATH = '/api/qoder-cloud-agents/auth'
 export const PAT_QUESTION_ID = 'qoder-cloud-agents-pat'
 
-const FALLBACK_TOKEN_ENVS = ['QODER_PERSONAL_ACCESS_TOKEN'] as const
+const FALLBACK_TOKEN_ENVS = ['QODER_PERSONAL_ACCESS_TOKEN', 'QODER_ACCESS_TOKEN'] as const
+const PAT_SHAPE_RE = /^pt-[A-Za-z0-9._~+/=-]{12,}$/
 const UNANSWERABLE = new Set(['NO_PROVIDER', 'DELEGATED_CALLER', 'CALLER_NOT_LIVE'])
 const CANCEL_PAT_OPTION = 'Cancel for now (I need to create a token first)'
 
@@ -63,7 +64,7 @@ export interface ClearAuthResult extends AuthStatusView {
 export interface AuthControllerDeps {
   readonly ctx: Context
   readonly entryId: string
-  readonly initialBaseURL: string
+  readonly explicitBaseURL: string | undefined
   readonly tokenEnv: string
   readonly inlineToken: string | undefined
   readonly gitTokenEnv: string
@@ -133,17 +134,21 @@ export function validateGatewayBaseUrl(rawUrl: string): string {
   return cleaned
 }
 
+export function isPatToken(value: string): boolean {
+  return PAT_SHAPE_RE.test(value.trim())
+}
+
 /**
  * Extract a Qoder PAT (`pt-...`) from raw user paste input, tolerating
  * surrounding `.env` assignments (`QODER_PAT=pt-...`), `export`, `Bearer`,
- * or quotes.
+ * or quotes while preserving trailing `-` and base64 padding (`=`).
  */
 export function extractPatToken(raw: string): string {
   const trimmed = raw.trim()
   if (trimmed.length === 0) return ''
-  const ptMatch = trimmed.match(/\b(pt-[A-Za-z0-9_-]{8,})\b/)
+  const ptMatch = trimmed.match(/(?:^|[\s'":=])(pt-[A-Za-z0-9._~+/=-]{8,})(?=$|[\s'"])/)
   if (ptMatch?.[1] !== undefined) return ptMatch[1]
-  const assignMatch = trimmed.match(/^(?:export\s+)?[A-Z0-9_]+\s*=\s*(['"]?)([^\s'"]+)\1$/i)
+  const assignMatch = trimmed.match(/^(?:export\s+)?[A-Z_][A-Z0-9_]*\s*=\s*(?!=)(['"]?)([^\s'"]+)\1$/)
   if (assignMatch?.[2] !== undefined) return assignMatch[2].trim()
   const bearerMatch = trimmed.match(/^Bearer\s+([^\s'"]+)$/i)
   if (bearerMatch?.[1] !== undefined) return bearerMatch[1].trim()
@@ -154,7 +159,7 @@ export function extractPatToken(raw: string): string {
 export function extractGitToken(raw: string): string {
   const trimmed = raw.trim()
   if (trimmed.length === 0) return ''
-  const assignMatch = trimmed.match(/^(?:export\s+)?[A-Z0-9_]+\s*=\s*(['"]?)([^\s'"]+)\1$/i)
+  const assignMatch = trimmed.match(/^(?:export\s+)?[A-Z_][A-Z0-9_]*\s*=\s*(?!=)(['"]?)([^\s'"]+)\1$/)
   if (assignMatch?.[2] !== undefined) return assignMatch[2].trim()
   const bearerMatch = trimmed.match(/^Bearer\s+([^\s'"]+)$/i)
   if (bearerMatch?.[1] !== undefined) return bearerMatch[1].trim()
@@ -200,17 +205,19 @@ function jsonResponse(body: unknown, status = 200): Response {
 
 export function createAuthController(deps: AuthControllerDeps): AuthController {
   const { ctx, entryId } = deps
-  let runtimeBaseURL = deps.initialBaseURL.trim().replace(/\/+$/, '')
-  if (deps.initialBaseURL === DEFAULT_BASE_URL) {
+  const resolveAmbientBaseURL = (): string | undefined => {
     const ambientBase = launchEnvironmentOf(ctx).get(credentialRef('QODER_BASE_URL'))?.value?.trim()
-    if (ambientBase !== undefined && ambientBase.length > 0) {
-      try {
-        runtimeBaseURL = validateGatewayBaseUrl(ambientBase)
-      } catch {
-        // Ignore malformed ambient QODER_BASE_URL
-      }
+    if (ambientBase === undefined || ambientBase.length === 0) return undefined
+    try {
+      return validateGatewayBaseUrl(ambientBase)
+    } catch {
+      return undefined
     }
   }
+  const ambientBaseURL = resolveAmbientBaseURL()
+  const explicitBaseURL = deps.explicitBaseURL?.trim().replace(/\/+$/, '')
+  const effectiveStartupBase = explicitBaseURL ?? ambientBaseURL ?? DEFAULT_BASE_URL
+  let runtimeBaseURL = effectiveStartupBase
 
   // `undefined` = read from inline config / credentials / env; `''` = explicitly cleared in-process.
   let runtimeTokenOverride: string | undefined
@@ -365,7 +372,7 @@ export function createAuthController(deps: AuthControllerDeps): AuthController {
     let inlineTokenHandled = deps.inlineToken === undefined
     if (settings !== undefined && hasSettingsNs) {
       const ops: ({ op: 'set'; path: string[]; value: unknown } | { op: 'unset'; path: string[] })[] = []
-      if (verifiedURL !== deps.initialBaseURL.trim().replace(/\/+$/, '')) {
+      if (verifiedURL !== effectiveStartupBase) {
         ops.push({ op: 'set', path: ['baseURL'], value: verifiedURL })
       }
       if (deps.inlineToken !== undefined) {

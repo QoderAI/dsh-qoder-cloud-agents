@@ -652,13 +652,47 @@ class StubConnection extends Service {
 }
 
 describe('interactive PAT setup, auth API, and region auto-detection', () => {
-  it('extracts PAT tokens from raw paste, .env assignments, export lines, and Bearer headers', () => {
+  it('extracts PAT tokens from raw paste, .env assignments, export lines, and Bearer headers without corrupting trailing dashes or base64 padding', () => {
     expect(plugin.extractPatToken('  pt-abc12345_def67890  ')).toBe('pt-abc12345_def67890')
+    expect(plugin.extractPatToken('pt-abc123456789-')).toBe('pt-abc123456789-')
+    expect(plugin.extractPatToken('"pt-abc123456789-"')).toBe('pt-abc123456789-')
+    expect(plugin.extractPatToken('dGVzdA==')).toBe('dGVzdA==')
     expect(plugin.extractPatToken('QODER_PAT=pt-abc12345_def67890')).toBe('pt-abc12345_def67890')
-    expect(plugin.extractPatToken('export QODER_PAT="pt-abc12345_def67890"')).toBe('pt-abc12345_def67890')
+    expect(plugin.extractPatToken('export QODER_PERSONAL_ACCESS_TOKEN="pt-abc12345_def67890"')).toBe('pt-abc12345_def67890')
     expect(plugin.extractPatToken('Bearer pt-abc12345_def67890')).toBe('pt-abc12345_def67890')
+    expect(plugin.isPatToken('pt-abc123456789-')).toBe(true)
+    expect(plugin.isPatToken('my-unrelated-clipboard-secret')).toBe(false)
+    expect(plugin.isPatToken('dGVzdA==')).toBe(false)
     expect(plugin.patConsoleUrl(plugin.INTL_BASE_URL)).toBe(plugin.INTL_PAT_URL)
     expect(plugin.patConsoleUrl(plugin.CN_BASE_URL)).toBe(plugin.CN_PAT_URL)
+  })
+
+  it('reuses ambient QODER_PERSONAL_ACCESS_TOKEN / QODER_ACCESS_TOKEN and QODER_BASE_URL out-of-the-box', async () => {
+    const mock = await startMockQoder({
+      token: 'pt-cli_sdk_reused_token',
+      environments: [{ id: 'env_cli_1', name: 'Default', config: { type: 'cloud' } }],
+      agents: [{ id: 'agent_cli_1', name: 'dsh-qoder-cloud-delegate' }],
+      stream: idleStream,
+    })
+    cleanups.push(mock.close)
+    const prevPat = process.env.QODER_PAT
+    const prevPersonal = process.env.QODER_PERSONAL_ACCESS_TOKEN
+    const prevAccess = process.env.QODER_ACCESS_TOKEN
+    const prevBase = process.env.QODER_BASE_URL
+    delete process.env.QODER_PAT
+    delete process.env.QODER_PERSONAL_ACCESS_TOKEN
+    process.env.QODER_ACCESS_TOKEN = 'pt-cli_sdk_reused_token'
+    process.env.QODER_BASE_URL = mock.baseURL
+    cleanups.push(async () => {
+      if (prevPat === undefined) delete process.env.QODER_PAT; else process.env.QODER_PAT = prevPat
+      if (prevPersonal === undefined) delete process.env.QODER_PERSONAL_ACCESS_TOKEN; else process.env.QODER_PERSONAL_ACCESS_TOKEN = prevPersonal
+      if (prevAccess === undefined) delete process.env.QODER_ACCESS_TOKEN; else process.env.QODER_ACCESS_TOKEN = prevAccess
+      if (prevBase === undefined) delete process.env.QODER_BASE_URL; else process.env.QODER_BASE_URL = prevBase
+    })
+
+    const { provider } = await mountWith([], {})
+    const res = await (await start(provider, plain, 'zero config run')).result
+    expect(res.stopReason).toBe('completed')
   })
 
   it('verifies PAT via /api/qoder-cloud-agents/auth, auto-detects China gateway, clears stale bindings, and persists without restart', async () => {

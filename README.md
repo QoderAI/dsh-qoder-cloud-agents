@@ -55,7 +55,7 @@
      1. 点击 **「前往 Qoder 生成令牌」** 自动打开 Qoder 令牌创建页；
      2. 复制生成的 `pt-…` 令牌，切回弹窗点击 **「粘贴剪贴板并连接」**（或直接 `⌘V` / `Ctrl+V` 粘贴），插件会自动识别国际站 / 中国站、在线校验并安全保存到 dsh 凭据库（`~/.dsh/.credentials.yaml`，权限 `0600`），同时可展开填写可选的 `QODER_GIT_TOKEN`。
    - **方式 B（斜杠命令 / 对话内补填）**：在对话框输入 `/qoder-cloud-agents login` 打开令牌生成页，再用 `/qoder-cloud-agents auth pt-<your-qoder-pat>` 在线校验保存；若未配置就直接发起了云端任务，插件也会在对话内弹窗引导粘贴 `pt-…` 并继续当前任务。
-   - **方式 C（环境变量 / 无界面部署）**：写入 `~/.dsh/.env`（需重启 dsh 生效）：
+   - **方式 C（自动复用本机 Qoder CLI / SDK 环境变量或 `.env`）**：若本机或 `~/.dsh/.env` 已配置 `QODER_PAT`、`QODER_PERSONAL_ACCESS_TOKEN` 或 `QODER_ACCESS_TOKEN`（及可选的 `QODER_BASE_URL`），插件启动时会自动识别直连：
 
      ```bash
      echo 'QODER_PAT=pt-<your-qoder-pat>' >> ~/.dsh/.env
