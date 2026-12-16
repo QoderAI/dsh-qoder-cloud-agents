@@ -28,7 +28,8 @@ import type {} from '@deepseek-ai/dsh-settings'
 import type {} from '@deepseek-ai/dsh-user-questions'
 import type {} from '@deepseek-ai/dsh-llm'
 import { DEFAULT_BASE_URL, QoderCloudClient } from './client.ts'
-import { CLOUD_PROVIDER, QoderCloudAdapter, type CloudTurnContext } from './cloud-mode.ts'
+import { CLOUD_PRESET_ID, CLOUD_PROVIDER, QoderCloudAdapter, type CloudTurnContext } from './cloud-mode.ts'
+import { pinCloudModel } from './cloud-route.ts'
 import { qoderCloudCommand } from './command.ts'
 import { DEFAULT_TIMEOUT_MS, startQoderCloudRun } from './run.ts'
 import { TargetResolver, type Asker, type Selection } from './target.ts'
@@ -163,11 +164,30 @@ function sessionCwd(ctx: Context, session: unknown): string | undefined {
   return typeof header?.cwd === 'string' ? header.cwd : undefined
 }
 
-/** Live root agent of a dsh session, the one user questions must be addressed to. */
-function rootAgentOf(ctx: Context, sessionId: string): { session: unknown } | undefined {
-  const agents = (ctx as unknown as { get(name: string): unknown }).get('agents') as
-    { roots?(): readonly { session: { id: unknown } }[] } | undefined
-  return agents?.roots?.().find(agent => agent.session.id === sessionId)
+/**
+ * Live root agent of a dsh session, the one user questions must be addressed to.
+ * Supports both dsh 0.2.0–0.2.1 (`agents.roots()`) and dsh 0.2.2+ / 0.3+ (`agents.get()` / `agents.list()`).
+ */
+function rootAgentOf(ctx: Context, sessionId: string | undefined): { session: unknown; model?: unknown } | undefined {
+  const agents = (ctx as unknown as { get(name: string): unknown }).get('agents') as {
+    get?(id: string): { session?: { id?: unknown; header?: { origin?: unknown } }; model?: unknown } | undefined
+    roots?(): readonly { session: { id: unknown }; model?: unknown }[]
+    list?(): readonly { session: { id: unknown; header?: { origin?: unknown } }; model?: unknown }[]
+    currentInitiator?(): { session?: { id?: unknown; header?: { origin?: unknown } }; model?: unknown } | undefined
+  } | undefined
+  if (agents === undefined) return undefined
+  if (sessionId !== undefined) {
+    if (typeof agents.roots === 'function') {
+      return agents.roots().find(agent => agent.session.id === sessionId)
+    }
+    const found = agents.get?.(sessionId) ?? agents.list?.().find(agent => agent.session.id === sessionId)
+    if (found?.session === undefined) return undefined
+    if (found.session.header?.origin === 'subagent') return undefined
+    return found as { session: unknown; model?: unknown }
+  }
+  const initiator = agents.currentInitiator?.()
+  if (initiator?.session === undefined || initiator.session.header?.origin === 'subagent') return undefined
+  return initiator as { session: unknown; model?: unknown }
 }
 
 class QoderCloudProvider implements SubagentProvider {
@@ -280,7 +300,7 @@ export function apply(ctx: Context, config: Config): void {
 
   // Cloud mode: the `qoder-cloud-agents` model route the 「云端模式」 preset pins.
   const turnContext = (sessionId: string | undefined): CloudTurnContext => {
-    const agent = sessionId === undefined ? undefined : rootAgentOf(ctx, sessionId)
+    const agent = rootAgentOf(ctx, sessionId)
     const questions = ctx.get('userQuestions')
     return {
       cwd: agent === undefined ? undefined : sessionCwd(ctx, agent.session),
@@ -289,6 +309,56 @@ export function apply(ctx: Context, config: Config): void {
         : (items, signal) => questions.ask({ agent: agent as never, signal, questions: items }),
     }
   }
+
+  // Keep the blank session's model selection synchronized when the user toggles
+  // the 「云端模式」 switch on or off before the first turn starts. Note: dsh 0.3
+  // emits `agent-preset/selected` from inside `Session.append`'s observer pass
+  // while `appending === true`, so reentrant appends defer one microtask.
+  ;(ctx as unknown as {
+    on(event: string, listener: (sessionId: unknown, agentPreset: unknown) => void): void
+  }).on('agent-preset/selected', (sessionId, agentPreset) => {
+    if (typeof sessionId !== 'string' || typeof agentPreset !== 'string') return
+    const syncPresetModel = (): void => {
+      const agent = rootAgentOf(ctx, sessionId)
+      if (agent === undefined) return
+      const effectivePreset = (ctx as unknown as {
+        get(name: string): { presetForSession?(session: unknown): string | null } | undefined
+      }).get('agentPresets')?.presetForSession?.(agent.session) ?? agentPreset
+      if (effectivePreset === CLOUD_PRESET_ID) {
+        pinCloudModel(agent)
+        return
+      }
+      const model = agent.model as {
+        current?(): { provider?: string; model?: string } | undefined
+        select?(selection: { provider: string; model: string; reasoningEffort?: unknown }): void
+      } | undefined
+      if (typeof model?.select !== 'function' || model.current?.()?.provider !== CLOUD_PROVIDER) return
+      const defaults = (ctx as unknown as {
+        get(name: string): { currentSelection?(): { provider?: string; model?: string; reasoningEffort?: unknown } } | undefined
+      }).get('agentDefaultModel')?.currentSelection?.()
+      if (
+        typeof defaults?.provider === 'string' && defaults.provider.length > 0 && defaults.provider !== CLOUD_PROVIDER
+        && typeof defaults.model === 'string' && defaults.model.length > 0
+      ) {
+        model.select({
+          provider: defaults.provider,
+          model: defaults.model,
+          ...(defaults.reasoningEffort === undefined ? {} : { reasoningEffort: defaults.reasoningEffort }),
+        })
+      }
+    }
+    try {
+      syncPresetModel()
+    } catch (error: unknown) {
+      if (error instanceof Error && /reenter/i.test(error.message)) {
+        queueMicrotask(() => {
+          try { syncPresetModel() } catch { /* session disposed before microtask */ }
+        })
+        return
+      }
+      throw error
+    }
+  })
   ctx.inject(['llm'], (scope) => {
     scope.llm.registerAdapter([CLOUD_PROVIDER], new QoderCloudAdapter({
       client,

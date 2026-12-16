@@ -13,9 +13,13 @@ type Script = (ctx: StreamContext) => Promise<void>
 export interface StreamContext {
   /** Write one event frame (also appended to the session history). */
   emit(event: Record<string, unknown>): string
+  /** Persist an event in session history (visible to REST GET /events) without sending an SSE frame. */
+  persistOnly(event: Record<string, unknown>): string
   heartbeat(): void
   /** Drop the connection without a terminating frame. */
   drop(): void
+  /** Close the SSE response cleanly. */
+  closeCleanly(): void
   /** Resolve when the client posts an event of `type`. */
   waitFor(type: string): Promise<any>
   readonly lastEventId: string | undefined
@@ -35,6 +39,8 @@ export async function startMockQoder(options: {
   const sid = options.sessionId ?? 'sess_1'
   const requests: RecordedRequest[] = []
   const posted: any[] = []
+  const history: Record<string, unknown>[] = []
+  let sessionStatus = 'idle'
   const waiters: { type: string; resolve: (event: any) => void }[] = []
   let seq = 0
   let connections = 0
@@ -59,10 +65,25 @@ export async function startMockQoder(options: {
     if (req.method === 'POST' && path === '/environments') return json(200, { id: 'env_new', name: body.name })
     if (req.method === 'GET' && path === '/agents') return json(200, { data: options.agents ?? [] })
     if (req.method === 'POST' && path === '/agents') return json(200, { id: 'agent_new', name: body.name, version: 1 })
-    if (req.method === 'POST' && path === '/sessions') return json(200, { id: sid, status: 'idle' })
+    if (req.method === 'POST' && path === '/sessions') {
+      sessionStatus = 'idle'
+      return json(200, { id: sid, status: sessionStatus })
+    }
+    if (req.method === 'GET' && path === `/sessions/${sid}`) {
+      return json(200, { id: sid, status: sessionStatus })
+    }
+    if (req.method === 'GET' && path === `/sessions/${sid}/events`) {
+      const afterId = url.searchParams.get('after_id')
+      if (afterId !== null && afterId.length > 0) {
+        const idx = history.findIndex(e => e.id === afterId)
+        return json(200, { data: idx >= 0 ? history.slice(idx + 1) : [] })
+      }
+      return json(200, { data: history })
+    }
     if (req.method === 'POST' && path === `/sessions/${sid}/events`) {
       const data = body.events.map((event: any) => ({ ...event, id: nextId() }))
       posted.push(...data)
+      history.push(...data)
       for (const event of data) {
         for (const waiter of waiters.filter(w => w.type === event.type)) {
           waiters.splice(waiters.indexOf(waiter), 1)
@@ -72,7 +93,10 @@ export async function startMockQoder(options: {
       return json(200, { data })
     }
     if (req.method === 'POST' && path === `/sessions/${sid}/cancel`) return json(202, { id: sid, type: 'session', status: 'canceling' })
-    if (req.method === 'POST' && path === `/sessions/${sid}/archive`) return json(200, { id: sid, status: 'terminated' })
+    if (req.method === 'POST' && path === `/sessions/${sid}/archive`) {
+      sessionStatus = 'terminated'
+      return json(200, { id: sid, status: 'terminated' })
+    }
     if (req.method === 'GET' && path === `/sessions/${sid}/events/stream`) return stream(req, res)
     json(404, { type: 'error', error: { type: 'not_found_error', message: path } })
   })
@@ -84,12 +108,21 @@ export async function startMockQoder(options: {
     const ctx: StreamContext = {
       emit(event) {
         const id = nextId()
-        const frame = JSON.stringify({ id, processed_at: new Date().toISOString(), ...event })
+        const payload = { id, processed_at: new Date().toISOString(), ...event }
+        history.push(payload)
+        const frame = JSON.stringify(payload)
         res.write(`id: ${id}\r\nevent: ${String(event.type)}\r\ndata: ${frame}\r\n\r\n`)
+        return id
+      },
+      persistOnly(event) {
+        const id = nextId()
+        const payload = { id, processed_at: new Date().toISOString(), ...event }
+        history.push(payload)
         return id
       },
       heartbeat() { res.write(': heartbeat\n\n') },
       drop() { setTimeout(() => res.destroy(), 50) },
+      closeCleanly() { res.end() },
       waitFor(type) {
         const seen = posted.find(e => e.type === type && !e.consumed)
         if (seen !== undefined) {

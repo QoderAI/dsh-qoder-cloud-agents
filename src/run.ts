@@ -18,7 +18,6 @@ import {
   type SubagentStopReason,
 } from '@deepseek-ai/dsh-subagent'
 import {
-  delay,
   type QoderCloudClient,
   type SessionEvent,
   type SessionResource,
@@ -317,43 +316,33 @@ export async function startQoderCloudRun(
   }
 
   const follow = async (): Promise<SubagentResult> => {
-    let failures = 0
-    for (;;) {
-      try {
-        for await (const event of client.streamEvents(id, lastEventId, controller.signal)) {
-          failures = 0
-          if (event.id !== undefined) lastEventId = event.id
-          fold.push(event)
-          if (event.type === 'session.status_idle') {
-            const reason = event.stop_reason?.type ?? 'end_turn'
-            if (reason === 'requires_action') {
-              await answerPause(event.stop_reason?.event_ids ?? [])
-              continue
-            }
-            fold.stopReason = reason
-            const stopReason = STOP_REASONS[reason] ?? 'completed'
-            return {
-              output: output(reason),
-              ...stopReason === 'error' ? { diagnostic: fold.errorMessage ?? `Qoder Cloud turn ended with ${reason}` } : {},
-              stopReason,
-            }
-          }
-          if (event.type === 'session.status_terminated' || event.type === 'session.deleted') {
-            fold.stopReason = 'terminated'
-            return {
-              output: output('terminated'),
-              diagnostic: fold.errorMessage ?? `Qoder Cloud session ${id} was terminated`,
-              stopReason: 'error',
-            }
-          }
+    for await (const event of client.followSessionEvents(id, lastEventId, controller.signal, { maxFailures: MAX_STREAM_FAILURES })) {
+      if (event.id !== undefined) lastEventId = event.id
+      fold.push(event)
+      if (event.type === 'session.status_idle') {
+        const reason = event.stop_reason?.type ?? 'end_turn'
+        if (reason === 'requires_action') {
+          await answerPause(event.stop_reason?.event_ids ?? [])
+          continue
         }
-      } catch (error: unknown) {
-        if (controller.signal.aborted) throw error
-        if (++failures >= MAX_STREAM_FAILURES) throw error
+        fold.stopReason = reason
+        const stopReason = STOP_REASONS[reason] ?? 'completed'
+        return {
+          output: output(reason),
+          ...stopReason === 'error' ? { diagnostic: fold.errorMessage ?? `Qoder Cloud turn ended with ${reason}` } : {},
+          stopReason,
+        }
       }
-      // The stream never closes on idle; an end or error is transport loss.
-      await delay(Math.min(1_000 * 2 ** failures, 15_000), controller.signal)
+      if (event.type === 'session.status_terminated' || event.type === 'session.deleted') {
+        fold.stopReason = 'terminated'
+        return {
+          output: output('terminated'),
+          diagnostic: fold.errorMessage ?? `Qoder Cloud session ${id} was terminated`,
+          stopReason: 'error',
+        }
+      }
     }
+    throw new Error(`qoder-cloud-agents: event stream for session ${id} ended before completion`)
   }
 
   const following = follow()
