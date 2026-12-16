@@ -8,7 +8,7 @@
  * @module dsh-qoder-cloud-agents/client
  */
 
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import {
   APIError,
   ManagedClient,
@@ -106,14 +106,22 @@ const DEFAULT_RECONCILE_INTERVAL_MS = 2_500
 const DEFAULT_MAX_STREAM_FAILURES = 6
 
 export class QoderCloudClient {
+  readonly baseURL: string
+  readonly authFingerprint: string
   private readonly sdk: ManagedClient
   private readonly streamReconcileIntervalMs: number
 
   constructor(options: QoderCloudClientOptions) {
+    const normalizedBaseURL = options.baseURL.replace(/\/+$/, '')
+    this.baseURL = normalizedBaseURL
+    this.authFingerprint = createHash('sha256')
+      .update(`${normalizedBaseURL}\0${options.token}`)
+      .digest('hex')
+      .slice(0, 16)
     this.streamReconcileIntervalMs = options.streamReconcileIntervalMs ?? DEFAULT_RECONCILE_INTERVAL_MS
     this.sdk = new ManagedClient({
       pat: options.token,
-      baseURL: options.baseURL.replace(/\/+$/, ''),
+      baseURL: normalizedBaseURL,
       maxRetries: options.maxRetries ?? 3,
       ...options.headers === undefined ? {} : { defaultHeaders: options.headers },
       ...options.fetch === undefined ? {} : { fetch: options.fetch },

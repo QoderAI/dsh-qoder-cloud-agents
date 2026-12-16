@@ -41,6 +41,8 @@ const MAX_STREAM_FAILURES = 6
 /** What a successful reply records for the next turn. */
 interface CloudReplay {
   readonly remoteSessionId: string
+  readonly baseURL?: string
+  readonly authFingerprint?: string
 }
 
 /** Session-scoped facts the adapter needs from the host, resolved per turn. */
@@ -52,7 +54,7 @@ export interface CloudTurnContext {
 }
 
 export interface CloudModeOptions {
-  readonly client: () => Promise<QoderCloudClient | string>
+  readonly client: (asker?: Asker | undefined, signal?: AbortSignal) => Promise<QoderCloudClient | string>
   readonly resolver: TargetResolver
   /** Session cwd and answerer for a dsh session id. */
   readonly turnContext: (sessionId: string | undefined) => CloudTurnContext
@@ -100,7 +102,11 @@ export function splitHistory(messages: readonly RequestMessage[]): { replay: Clo
     const state = source.provider === CLOUD_PROVIDER ? (source.replayState as { response?: unknown } | undefined) : undefined
     const response = state?.response as Partial<CloudReplay> | undefined
     if (typeof response?.remoteSessionId === 'string') {
-      replay = { remoteSessionId: response.remoteSessionId }
+      replay = {
+        remoteSessionId: response.remoteSessionId,
+        ...(typeof response.baseURL === 'string' ? { baseURL: response.baseURL } : {}),
+        ...(typeof response.authFingerprint === 'string' ? { authFingerprint: response.authFingerprint } : {}),
+      }
       break
     }
   }
@@ -184,10 +190,18 @@ export class QoderCloudAdapter extends LlmAdapter {
    * Retains `preamble` until the initial `sendEvents` succeeds so retrying a
    * failed first send still delivers workspace mounting instructions.
    */
-  private readonly remoteByDshSession = new Map<string, { id: string; preamble?: string }>()
+  private readonly remoteByDshSession = new Map<
+    string,
+    { id: string; preamble?: string; baseURL: string; authFingerprint: string }
+  >()
 
   constructor(private readonly options: CloudModeOptions) {
     super()
+  }
+
+  /** Drop cached session bindings when credentials or gateway are rotated. */
+  clearSessionCache(): void {
+    this.remoteByDshSession.clear()
   }
 
   override providerInfo(provider: string): LlmProviderInfo {
@@ -220,11 +234,40 @@ export class QoderCloudAdapter extends LlmAdapter {
     if (input.trim().length === 0) {
       throw new LlmError('Cloud mode received no user text to send', 'EMPTY_REQUEST')
     }
-    const client = await this.options.client()
+    const sessionKey = options.sessionId as string | undefined
+    const turnCtx = this.options.turnContext(sessionKey)
+    let client: QoderCloudClient | string
+    try {
+      client = await this.options.client(turnCtx.asker, signal)
+    } catch (error: unknown) {
+      if (signal.aborted) throw error
+      const msg = error instanceof Error ? error.message : String(error)
+      throw new LlmError(`Qoder Cloud: ${msg}`, 'AUTH', { cause: error })
+    }
     if (typeof client === 'string') throw new LlmError(`Qoder Cloud: ${client}`, 'AUTH')
 
-    const sessionKey = options.sessionId as string | undefined
-    const cached = sessionKey === undefined ? undefined : this.remoteByDshSession.get(sessionKey)
+    if (
+      replay !== undefined
+      && (
+        (replay.baseURL !== undefined && replay.baseURL !== client.baseURL)
+        || (replay.authFingerprint !== undefined && replay.authFingerprint !== client.authFingerprint)
+      )
+    ) {
+      throw new LlmError(
+        'Qoder Cloud credentials or gateway changed since this conversation started; start a new Cloud Mode session to continue with the new account.',
+        'AUTH',
+      )
+    }
+
+    const rawCached = sessionKey === undefined ? undefined : this.remoteByDshSession.get(sessionKey)
+    let cached = rawCached
+    if (
+      rawCached !== undefined
+      && (rawCached.baseURL !== client.baseURL || rawCached.authFingerprint !== client.authFingerprint)
+    ) {
+      if (sessionKey !== undefined) this.remoteByDshSession.delete(sessionKey)
+      cached = undefined
+    }
     let remoteSessionId = replay?.remoteSessionId ?? cached?.id
     let pendingPreamble = replay === undefined ? cached?.preamble : undefined
     const writer = new ChunkWriter()
@@ -233,7 +276,12 @@ export class QoderCloudAdapter extends LlmAdapter {
       remoteSessionId = created.id
       pendingPreamble = created.preamble
       if (sessionKey !== undefined) {
-        this.remoteByDshSession.set(sessionKey, { id: remoteSessionId, preamble: pendingPreamble })
+        this.remoteByDshSession.set(sessionKey, {
+          id: remoteSessionId,
+          preamble: pendingPreamble,
+          baseURL: client.baseURL,
+          authFingerprint: client.authFingerprint,
+        })
       }
       if (created.notes.length > 0) yield* writer.reasoning(created.notes.join('\n'))
     }
@@ -245,7 +293,13 @@ export class QoderCloudAdapter extends LlmAdapter {
     } catch (error: unknown) {
       throw toLlmError(error, 'Qoder Cloud refused the message')
     }
-    if (sessionKey !== undefined) this.remoteByDshSession.set(sessionKey, { id: remoteSessionId })
+    if (sessionKey !== undefined) {
+      this.remoteByDshSession.set(sessionKey, {
+        id: remoteSessionId,
+        baseURL: client.baseURL,
+        authFingerprint: client.authFingerprint,
+      })
+    }
     const id = remoteSessionId
     const onAbort = (): void => { void client.cancelSession(id, AbortSignal.timeout(10_000)).catch(() => {}) }
     signal.addEventListener('abort', onAbort, { once: true })
@@ -354,7 +408,13 @@ export class QoderCloudAdapter extends LlmAdapter {
             yield {
               type: 'finish',
               reason: reason === 'max_tokens' ? { kind: 'max-tokens' } : { kind: 'stop' },
-              replayState: { response: { remoteSessionId } satisfies CloudReplay },
+              replayState: {
+                response: {
+                  remoteSessionId,
+                  baseURL: client.baseURL,
+                  authFingerprint: client.authFingerprint,
+                } satisfies CloudReplay,
+              },
             }
             return
           }

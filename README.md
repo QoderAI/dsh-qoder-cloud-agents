@@ -4,9 +4,9 @@
 
 | 入口 | 用法 | 适合 |
 |---|---|---|
-| 云端模式 | 新会话输入框上方最右侧的「云端模式」开关 | 整个会话在云端执行，回复实时显示，可在同一个云端沙箱里连续追问 |
+| 云端模式 | 新会话输入框上方最右侧的「云端模式」开关（旁带 🔑 令牌配置按钮） | 整个会话在云端执行，回复实时显示，可在同一个云端沙箱里连续追问 |
 | 子代理工具 `subagent_qoder_cloud_agents` | 普通会话里由 DeepSeek 调用 | 把某个子任务委派到云端，跑完后结果交回 DeepSeek |
-| 斜杠命令 `/qoder-cloud-agents` | 在对话框输入 | 查看和切换 Qoder 环境、Agent |
+| 斜杠命令 `/qoder-cloud-agents` | 在对话框输入 | 一键跳转生成并保存 Qoder PAT、查看和切换环境与 Agent |
 
 工作区是 git 仓库时，插件按 Qoder 控制台的方式把 `origin` 挂载到云端 `/data/workspace/<仓库名>`，并要求云端 Agent 把改动推送到新分支 `qoder-cloud-agents/<随机8位>`。
 
@@ -19,8 +19,8 @@
 ## 前置条件
 
 - Node.js 22 或更高版本，以及 npm。
-- DeepSeek Harness 0.2.x（`dsh --version` 可查看），或内置 dsh 0.2.x 的 Mac / Windows 客户端。
-- Qoder 个人访问令牌（PAT）：登录 [qoder.com](https://qoder.com)，在 Settings → Personal Access Tokens 中创建，形如 `pt-…`，只显示一次。
+- DeepSeek Harness 0.2.x 或 0.3.x（`dsh --version` 可查看），或内置对应版本的 Mac / Windows 客户端。
+- Qoder 个人访问令牌（PAT）：可在打开「云端模式」开关时一键跳转到 [qoder.com/account/integrations](https://qoder.com/account/integrations)（中国站为 [qoder.com.cn/account/integrations](https://qoder.com.cn/account/integrations)）创建，形如 `pt-…`，只显示一次。
 - 可选：代码仓库令牌。仓库是私有的，或者要让云端 `git push` 时才需要：
   - GitHub：fine-grained PAT 授予 Contents 读写，或 classic PAT 授予 `repo`。
   - GitLab.com、Gitee 等通用 Git：该平台的个人访问令牌（GitLab 需要 `read_repository` 和 `write_repository`），并在插件配置里写上用户名 `gitUsername`。
@@ -49,13 +49,19 @@
 
    安装时 dsh 会用 pnpm 从 npm 源拉取插件的运行时依赖 [Qoder Cloud Agents TypeScript SDK](https://github.com/QoderAI/qoder-cloud-agents-sdk-ts)，需要能访问 npm 源或其镜像。
 
-3. 把令牌写进 `~/.dsh/.env`，不要写进仓库或 yml 配置：
+3. 配置 Qoder 令牌（三种方式任选其一，前两种**立即生效、无需重启 dsh**）：
 
-   ```bash
-   echo 'QODER_PAT=pt-<your-qoder-pat>' >> ~/.dsh/.env
-   echo 'QODER_GIT_TOKEN=<your-git-token>' >> ~/.dsh/.env   # 公开仓库、只读可以不配
-   chmod 600 ~/.dsh/.env
-   ```
+   - **方式 A（推荐，界面一键配置）**：首次安装插件并启动 dsh 后，直接点击新会话输入框上方的「云端模式」开关（或旁边的 `🔑` 按钮），在弹出的配置框中：
+     1. 点击 **「前往 Qoder 生成令牌」** 自动打开 Qoder 令牌创建页；
+     2. 复制生成的 `pt-…` 令牌，切回弹窗点击 **「粘贴剪贴板并连接」**（或直接 `⌘V` / `Ctrl+V` 粘贴），插件会自动识别国际站 / 中国站、在线校验并安全保存到 dsh 凭据库（`~/.dsh/.credentials.yaml`，权限 `0600`），同时可展开填写可选的 `QODER_GIT_TOKEN`。
+   - **方式 B（斜杠命令 / 对话内补填）**：在对话框输入 `/qoder-cloud-agents login` 打开令牌生成页，再用 `/qoder-cloud-agents auth pt-<your-qoder-pat>` 在线校验保存；若未配置就直接发起了云端任务，插件也会在对话内弹窗引导粘贴 `pt-…` 并继续当前任务。
+   - **方式 C（自动复用本机 Qoder CLI / SDK 环境变量或 `.env`）**：若本机或 `~/.dsh/.env` 已配置 `QODER_PAT`、`QODER_PERSONAL_ACCESS_TOKEN` 或 `QODER_ACCESS_TOKEN`（及可选的 `QODER_BASE_URL`），插件启动时会自动识别直连：
+
+     ```bash
+     echo 'QODER_PAT=pt-<your-qoder-pat>' >> ~/.dsh/.env
+     echo 'QODER_GIT_TOKEN=<your-git-token>' >> ~/.dsh/.env   # 公开仓库、只读可以不配
+     chmod 600 ~/.dsh/.env
+     ```
 
 4. 通用 Git（GitHub 跳过）：打开 `~/.dsh/profiles/web/cordis.patch.yml`，加上用户名。文件里已有 `id: qoder-cloud-agents` 时只在它的 `config` 下补字段；文件只有一行 `[]` 时先删掉它：
 
@@ -83,7 +89,7 @@
 
    全部字段见 [src/index.ts](src/index.ts) 中的 `Config`。
 
-6. 重启 dsh：在 `dsh web` 的终端按 `Ctrl+C` 停掉再运行 `dsh web`；客户端用户完全退出（⌘Q）后重新打开。dsh 只在启动时读取插件和令牌。
+6. 首次安装完插件后重启一次 dsh 以加载插件（在 `dsh web` 的终端按 `Ctrl+C` 停掉再运行 `dsh web`；客户端完全退出 ⌘Q 后重新打开）。之后通过界面 `🔑` 按钮或 `/qoder-cloud-agents auth` 配置、更换令牌均实时生效，无需再次重启。
 
 ## 运行
 
@@ -115,12 +121,15 @@
 
 | 命令 | 作用 |
 |---|---|
-| `/qoder-cloud-agents` | 查看当前环境、Agent 和网关 |
+| `/qoder-cloud-agents` | 查看当前网关、令牌状态、环境与 Agent |
+| `/qoder-cloud-agents login [intl\|cn]` | 打开 Qoder 令牌创建页面并显示配置说明 |
+| `/qoder-cloud-agents auth <pt-…> [intl\|cn]` | 在线校验并保存 Qoder PAT（自动识别国际站 / 中国站，无需重启） |
+| `/qoder-cloud-agents logout` | 清除已保存在 dsh 凭据库中的 Qoder PAT |
 | `/qoder-cloud-agents env` | 列出环境（`*` 为当前） |
 | `/qoder-cloud-agents env <id或名称>` | 切换环境并保存 |
 | `/qoder-cloud-agents agent` | 列出 Agent |
 | `/qoder-cloud-agents agent <id或名称或 new>` | 切换 Agent；`new` 使用插件管理的 Agent |
-| `/qoder-cloud-agents reset` | 清除已保存的选择，下次重新选择 |
+| `/qoder-cloud-agents reset` | 清除已保存的环境与 Agent 选择，下次重新选择 |
 
 ## 验证结果
 
@@ -171,7 +180,8 @@ npm pack            # 打包 tgz（会先执行 build）
 
 | 文件 | 作用 |
 |---|---|
-| `src/index.ts` | 插件入口：配置、子代理提供方、云端模式模型路由 |
+| `src/index.ts` | 插件入口：配置、子代理提供方、云端模式模型路由与鉴权接口挂载 |
+| `src/auth.ts` | 免重启 PAT 校验、国际站 / 中国站自动识别、dsh 凭据库持久化与交互式补填 |
 | `src/cloud-mode.ts` / `src/cloud-route.ts` | 云端模式：把会话的每一轮转发到 Qoder Cloud Agents |
 | `src/run.ts` | 子代理工具的一次委派：建 session、挂载仓库、跟踪 SSE |
 | `src/target.ts` / `src/command.ts` | 环境与 Agent 的选择、`/qoder-cloud-agents` 命令 |

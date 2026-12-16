@@ -13,8 +13,6 @@
 
 import type { Context, Volatile } from '@deepseek-ai/cordis'
 import z from '@deepseek-ai/schemastery'
-import { credentialRef } from '@deepseek-ai/dsh-credentials'
-import { launchEnvironmentOf } from '@deepseek-ai/dsh-launch-environment'
 import {
   NO_START_CAPABILITIES,
   assertPositiveFinite,
@@ -24,16 +22,28 @@ import {
   type SubagentProvider,
 } from '@deepseek-ai/dsh-subagent'
 import type {} from '@deepseek-ai/dsh-commands'
+import type {} from '@deepseek-ai/dsh-credentials'
 import type {} from '@deepseek-ai/dsh-settings'
 import type {} from '@deepseek-ai/dsh-user-questions'
 import type {} from '@deepseek-ai/dsh-llm'
-import { DEFAULT_BASE_URL, QoderCloudClient } from './client.ts'
+import { AUTH_API_PATH, createAuthController } from './auth.ts'
+import { type QoderCloudClient } from './client.ts'
 import { CLOUD_PRESET_ID, CLOUD_PROVIDER, QoderCloudAdapter, type CloudTurnContext } from './cloud-mode.ts'
 import { pinCloudModel } from './cloud-route.ts'
 import { qoderCloudCommand } from './command.ts'
 import { DEFAULT_TIMEOUT_MS, startQoderCloudRun } from './run.ts'
 import { TargetResolver, type Asker, type Selection } from './target.ts'
 
+export {
+  AUTH_API_PATH,
+  CN_BASE_URL,
+  CN_PAT_URL,
+  INTL_BASE_URL,
+  INTL_PAT_URL,
+  extractPatToken,
+  isPatToken,
+  patConsoleUrl,
+} from './auth.ts'
 export { QoderCloudClient, QoderCloudError } from './client.ts'
 export { detectRepository, httpsRemote } from './git.ts'
 export { SelectionRequiredError } from './target.ts'
@@ -57,14 +67,14 @@ const DEFAULT_SYSTEM = [
 export interface Config {
   /** Provider name on `ctx.subagents` (default `qoder-cloud-agents`). */
   providerName?: string
-  /** Gateway base URL (default `https://api.qoder.com/api/v1/cloud`). */
-  baseURL?: string
+  /** Gateway base URL (default `https://api.qoder.com/api/v1/cloud`). Live-editable. */
+  baseURL?: Volatile<string | undefined> | string
   /** Credential / environment variable holding the Qoder PAT (default `QODER_PAT`). */
   tokenEnv?: string
-  /** Literal PAT; prefer {@link tokenEnv} so no secret enters configuration files. */
-  token?: string
+  /** Literal PAT; prefer {@link tokenEnv} so no secret enters configuration files. Live-editable. */
+  token?: Volatile<string | undefined> | string
   /** Cloud agent (`agent_…`); unset: the plugin-managed agent, or ask in an interactive UI. Live-editable. */
-  agentId?: Volatile<string | undefined>
+  agentId?: Volatile<string | undefined> | string
   /** Name of the plugin-managed cloud agent. */
   agentName?: string
   /** Model of the plugin-managed cloud agent (default `ultimate`). */
@@ -72,7 +82,7 @@ export interface Config {
   /** System prompt of the plugin-managed cloud agent. */
   system?: string
   /** Cloud environment (`env_…`); unset: ask in an interactive UI, fail when ambiguous headless. Live-editable. */
-  environmentId?: Volatile<string | undefined>
+  environmentId?: Volatile<string | undefined> | string
   /** `auto` mounts the cwd's git `origin` in the sandbox; `none` sends the task only. */
   repository?: 'auto' | 'none'
   /**
@@ -98,9 +108,9 @@ export interface Config {
 
 export const Config: z<Config> = z.object({
   providerName: z.string().min(1).default(DEFAULT_PROVIDER_NAME),
-  baseURL: z.string().min(1).default(DEFAULT_BASE_URL),
+  baseURL: z.string().min(1).volatile(),
   tokenEnv: z.string().role('credential-ref').default('QODER_PAT'),
-  token: z.string().role('secret'),
+  token: z.string().role('secret').volatile(),
   agentId: z.string().min(1).volatile(),
   agentName: z.string().min(1).default(DEFAULT_AGENT_NAME),
   model: z.string().min(1).default('ultimate'),
@@ -118,24 +128,8 @@ export const Config: z<Config> = z.object({
 }) as z<Config>
 
 /** Config after Cordis applied the schema defaults. */
-type ResolvedConfig = Required<Omit<Config, 'token' | 'agentId' | 'environmentId' | 'gitUsername'>>
-  & Pick<Config, 'token' | 'agentId' | 'environmentId' | 'gitUsername'>
-
-/**
- * Resolve a secret by credential name: the credential seam when mounted, else
- * the launch environment. Resolved per run so rotation applies immediately.
- */
-async function resolveSecret(ctx: Context, name: string): Promise<string | undefined> {
-  const ref = credentialRef(name)
-  const credentials = ctx.get('credentials')
-  if (credentials !== undefined) {
-    const hit = (await credentials.resolve(ref))?.value
-    if (hit !== undefined && hit.length > 0) return hit
-  }
-  // Without a mounted launch environment this falls back to process.env.
-  const ambient = launchEnvironmentOf(ctx).get(ref)?.value
-  return ambient !== undefined && ambient.length > 0 ? ambient : undefined
-}
+type ResolvedConfig = Required<Omit<Config, 'baseURL' | 'token' | 'agentId' | 'environmentId' | 'gitUsername'>>
+  & Pick<Config, 'baseURL' | 'token' | 'agentId' | 'environmentId' | 'gitUsername'>
 
 /** Read a volatile field whether Cordis wrapped it or a caller passed a plain value. */
 function live(value: Volatile<string | undefined> | string | undefined): string | undefined {
@@ -199,19 +193,20 @@ class QoderCloudProvider implements SubagentProvider {
     private readonly ctx: Context,
     private readonly config: ResolvedConfig,
     private readonly resolver: TargetResolver,
-    private readonly client: () => Promise<QoderCloudClient | string>,
+    private readonly ensureClient: (asker: Asker | undefined, signal: AbortSignal) => Promise<QoderCloudClient | string>,
+    private readonly gitToken: () => Promise<string | undefined>,
   ) {}
 
   async start(request: ResolvedSubagentStartRequest) {
     const cwd = assertUsableCwd('qoder-cloud-agents', 'child cwd', requestCwd(this.ctx, request))
-    const client = await this.client()
-    if (typeof client === 'string') throw new Error(`qoder-cloud-agents: ${client}`)
     const questions = this.ctx.get('userQuestions')
     const asker: Asker | undefined = questions === undefined
       ? undefined
       : (items, signal) => questions.ask({ agent: request.parent, signal, questions: items })
+    const client = await this.ensureClient(asker, request.signal)
+    if (typeof client === 'string') throw new Error(`qoder-cloud-agents: ${client}`)
     const gitToken = this.config.repository === 'auto'
-      ? await resolveSecret(this.ctx, this.config.gitTokenEnv)
+      ? await this.gitToken()
       : undefined
     return startQoderCloudRun({
       cwd,
@@ -248,21 +243,61 @@ export function apply(ctx: Context, config: Config): void {
   if (resolved.timeoutMs > MAX_TIMER_DELAY_MS) {
     throw new Error(`qoder-cloud-agents: timeoutMs must be no greater than ${MAX_TIMER_DELAY_MS}`)
   }
-  try {
-    new URL(resolved.baseURL)
-  } catch {
-    throw new Error(`qoder-cloud-agents: baseURL is not a valid URL: ${resolved.baseURL}`)
+  const initialBaseURL = live(resolved.baseURL)
+  if (initialBaseURL !== undefined) {
+    try {
+      new URL(initialBaseURL)
+    } catch {
+      throw new Error(`qoder-cloud-agents: baseURL is not a valid URL: ${initialBaseURL}`)
+    }
   }
 
   const loaderEntryId = (ctx.fiber as { entry?: { options?: { id?: string } } }).entry?.options?.id
   const entryId = loaderEntryId ?? DEFAULT_ENTRY_ID
-  const configured = (): Selection => ({
-    environmentId: live(resolved.environmentId),
-    agentId: live(resolved.agentId),
-  })
+
+  // Track process-local selection overrides (when Settings is absent or fails)
+  // while automatically honoring any later external live Settings edits.
+  let seenLiveEnv = live(resolved.environmentId)
+  let seenLiveAgent = live(resolved.agentId)
+  let hasEnvOverride = false
+  let envOverride: string | undefined
+  let hasAgentOverride = false
+  let agentOverride: string | undefined
+
+  const syncExternalSelection = (): void => {
+    const curEnv = live(resolved.environmentId)
+    if (curEnv !== seenLiveEnv) {
+      seenLiveEnv = curEnv
+      hasEnvOverride = false
+      envOverride = undefined
+    }
+    const curAgent = live(resolved.agentId)
+    if (curAgent !== seenLiveAgent) {
+      seenLiveAgent = curAgent
+      hasAgentOverride = false
+      agentOverride = undefined
+    }
+  }
+
+  const configured = (): Selection => {
+    syncExternalSelection()
+    return {
+      environmentId: hasEnvOverride ? envOverride : seenLiveEnv,
+      agentId: hasAgentOverride ? agentOverride : seenLiveAgent,
+    }
+  }
 
   /** Save into this entry's profile layer through Settings (live: volatile fields). */
   const persist = async (selection: Selection): Promise<boolean> => {
+    syncExternalSelection()
+    if ('environmentId' in selection) {
+      hasEnvOverride = true
+      envOverride = selection.environmentId
+    }
+    if ('agentId' in selection) {
+      hasAgentOverride = true
+      agentOverride = selection.agentId
+    }
     const settings = ctx.get('settings')
     if (settings === undefined) return false
     const ops = Object.entries(selection).map(([key, value]) => value === undefined
@@ -272,19 +307,13 @@ export function apply(ctx: Context, config: Config): void {
     try {
       if (!settings.describe().some(form => form.ns === entryId)) return false
       await settings.mutate(entryId, ops)
+      seenLiveEnv = live(resolved.environmentId)
+      seenLiveAgent = live(resolved.agentId)
       return true
     } catch (error: unknown) {
       ctx.logger.warn('qoder-cloud-agents: could not save the selection to the profile: %o', error)
       return false
     }
-  }
-
-  const client = async (): Promise<QoderCloudClient | string> => {
-    const token = resolved.token ?? await resolveSecret(ctx, resolved.tokenEnv)
-    if (token === undefined) {
-      return `no Qoder PAT — set ${resolved.tokenEnv} (environment, .env, or dsh credentials)`
-    }
-    return new QoderCloudClient({ baseURL: resolved.baseURL, token, headers: resolved.headers })
   }
 
   const resolver = new TargetResolver({
@@ -296,7 +325,22 @@ export function apply(ctx: Context, config: Config): void {
     persist,
   })
 
-  ctx.subagents.registerProvider(new QoderCloudProvider(resolved.providerName, ctx, resolved, resolver, client))
+  const auth = createAuthController({
+    ctx,
+    entryId,
+    configuredBaseURL: () => live(resolved.baseURL),
+    tokenEnv: resolved.tokenEnv,
+    configuredInlineToken: () => live(resolved.token),
+    gitTokenEnv: resolved.gitTokenEnv,
+    headers: resolved.headers,
+    configured,
+    resolver,
+    persistSelection: persist,
+  })
+
+  ctx.subagents.registerProvider(
+    new QoderCloudProvider(resolved.providerName, ctx, resolved, resolver, auth.ensureClient, auth.resolveGitToken),
+  )
 
   // Cloud mode: the `qoder-cloud-agents` model route the 「云端模式」 preset pins.
   const turnContext = (sessionId: string | undefined): CloudTurnContext => {
@@ -360,28 +404,54 @@ export function apply(ctx: Context, config: Config): void {
     }
   })
   ctx.inject(['llm'], (scope) => {
-    scope.llm.registerAdapter([CLOUD_PROVIDER], new QoderCloudAdapter({
-      client,
+    const adapter = new QoderCloudAdapter({
+      client: (asker, signal) => auth.ensureClient(asker, signal ?? new AbortController().signal),
       resolver,
       turnContext,
       repository: resolved.repository,
-      gitToken: () => resolveSecret(ctx, resolved.gitTokenEnv),
+      gitToken: auth.resolveGitToken,
       gitTokenEnv: resolved.gitTokenEnv,
       gitUsername: resolved.gitUsername,
       branchPrefix: resolved.branchPrefix,
       toolConfirmation: resolved.toolConfirmation,
       environmentVariables: resolved.environmentVariables,
-    }))
+    })
+    const offAuthChange = auth.onAuthChange(() => adapter.clearSessionCache())
+    scope.effect(() => offAuthChange)
+    scope.llm.registerAdapter([CLOUD_PROVIDER], adapter)
+  })
+
+  ctx.inject(['connection'], (scope) => {
+    const conn = (scope as unknown as {
+      connection: {
+        fetch: {
+          register(route: {
+            path: string
+            methods: readonly ('GET' | 'HEAD' | 'POST')[]
+            requestBody: 'buffered' | 'streaming'
+            fetch: (req: Request) => Promise<Response>
+          }): () => Promise<void>
+        }
+      }
+    }).connection
+    conn.fetch.register({
+      path: AUTH_API_PATH,
+      methods: ['GET', 'POST'],
+      requestBody: 'buffered',
+      fetch: auth.handleHttpRequest,
+    })
   })
 
   ctx.inject(['commands'], (scope) => {
     scope.commands.register(qoderCloudCommand({
       configured,
-      baseURL: resolved.baseURL,
-      client,
+      baseURL: auth.baseURL,
+      client: auth.client,
       resolver,
       persist,
       managedAgentName: resolved.agentName,
+      configureAuth: auth.configureAuth,
+      clearAuth: auth.clearAuth,
     }))
   })
 }

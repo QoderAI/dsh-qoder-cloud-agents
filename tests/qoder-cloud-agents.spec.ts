@@ -331,7 +331,16 @@ class StubSettings extends Service {
   readonly writes: { ns: string; ops: unknown[] }[] = []
   constructor(ctx: Context) { super(ctx, 'settings') }
   describe() { return [{ ns: 'qoder-cloud-agents', revision: 0 }] }
-  async mutate(ns: string, ops: unknown[]) { this.writes.push({ ns, ops }) }
+  async mutate(ns: string, ops: { op: string; path: string[]; value?: unknown }[]) {
+    for (const op of ops) {
+      const topKey = op.path[0]
+      const fieldSchema = topKey === undefined ? undefined : (plugin.Config as any).dict?.[topKey]
+      if (!fieldSchema?.meta?.volatile) {
+        throw new Error(`Config field "${op.path.join('.')}" is not volatile`)
+      }
+    }
+    this.writes.push({ ns, ops })
+  }
 }
 
 function stubQuestions(answer: (questions: any[]) => any) {
@@ -622,5 +631,394 @@ describe('repository resources (aligned with the Qoder console)', () => {
     const { provider } = await mountWith([], { token: 'pt-test', baseURL: mock.baseURL, gitTokenEnv: 'QODER_GIT_TOKEN_CODE' })
     await expect(start(provider, codeRepo, 'x')).rejects.toThrow('gitlab.example.com needs an account name')
     expect(mock.requests.map(r => r.path)).toEqual([])
+  })
+})
+
+class StubCredentials extends Service {
+  readonly store = new Map<string, string>()
+  constructor(ctx: Context) { super(ctx, 'credentials') }
+  async resolve(ref: string) {
+    const val = this.store.get(String(ref))
+    return val === undefined ? undefined : { value: val, source: 'file' }
+  }
+  async set(ref: string, value: string) {
+    this.store.set(String(ref), value)
+  }
+  async unset(ref: string) {
+    this.store.delete(String(ref))
+  }
+}
+
+class StubConnection extends Service {
+  readonly routes = new Map<string, { methods: readonly string[]; fetch: (req: Request) => Promise<Response> }>()
+  readonly fetch = {
+    register: (route: { path: string; methods: readonly string[]; fetch: (req: Request) => Promise<Response> }) => {
+      this.routes.set(route.path, route)
+      return async () => { this.routes.delete(route.path) }
+    },
+  }
+  constructor(ctx: Context) { super(ctx, 'connection') }
+}
+
+describe('interactive PAT setup, auth API, and region auto-detection', () => {
+  it('extracts PAT tokens from raw paste, .env assignments, export lines, and Bearer headers without corrupting trailing dashes or base64 padding', () => {
+    expect(plugin.extractPatToken('  pt-abc12345_def67890  ')).toBe('pt-abc12345_def67890')
+    expect(plugin.extractPatToken('pt-abc123456789-')).toBe('pt-abc123456789-')
+    expect(plugin.extractPatToken('"pt-abc123456789-"')).toBe('pt-abc123456789-')
+    expect(plugin.extractPatToken('dGVzdA==')).toBe('dGVzdA==')
+    expect(plugin.extractPatToken('QODER_PAT=pt-abc12345_def67890')).toBe('pt-abc12345_def67890')
+    expect(plugin.extractPatToken('export QODER_PERSONAL_ACCESS_TOKEN="pt-abc12345_def67890"')).toBe('pt-abc12345_def67890')
+    expect(plugin.extractPatToken('Bearer pt-abc12345_def67890')).toBe('pt-abc12345_def67890')
+    expect(plugin.isPatToken('pt-abc123456789-')).toBe(true)
+    expect(plugin.isPatToken('my-unrelated-clipboard-secret')).toBe(false)
+    expect(plugin.isPatToken('dGVzdA==')).toBe(false)
+    expect(plugin.patConsoleUrl(plugin.INTL_BASE_URL)).toBe(plugin.INTL_PAT_URL)
+    expect(plugin.patConsoleUrl(plugin.CN_BASE_URL)).toBe(plugin.CN_PAT_URL)
+  })
+
+  it('reuses ambient QODER_PERSONAL_ACCESS_TOKEN / QODER_ACCESS_TOKEN and QODER_BASE_URL out-of-the-box', async () => {
+    const mock = await startMockQoder({
+      token: 'pt-cli_sdk_reused_token',
+      environments: [{ id: 'env_cli_1', name: 'Default', config: { type: 'cloud' } }],
+      agents: [{ id: 'agent_cli_1', name: 'dsh-qoder-cloud-delegate' }],
+      stream: idleStream,
+    })
+    cleanups.push(mock.close)
+    const prevPat = process.env.QODER_PAT
+    const prevPersonal = process.env.QODER_PERSONAL_ACCESS_TOKEN
+    const prevAccess = process.env.QODER_ACCESS_TOKEN
+    const prevBase = process.env.QODER_BASE_URL
+    delete process.env.QODER_PAT
+    delete process.env.QODER_PERSONAL_ACCESS_TOKEN
+    process.env.QODER_ACCESS_TOKEN = 'pt-cli_sdk_reused_token'
+    process.env.QODER_BASE_URL = mock.baseURL
+    cleanups.push(async () => {
+      if (prevPat === undefined) delete process.env.QODER_PAT; else process.env.QODER_PAT = prevPat
+      if (prevPersonal === undefined) delete process.env.QODER_PERSONAL_ACCESS_TOKEN; else process.env.QODER_PERSONAL_ACCESS_TOKEN = prevPersonal
+      if (prevAccess === undefined) delete process.env.QODER_ACCESS_TOKEN; else process.env.QODER_ACCESS_TOKEN = prevAccess
+      if (prevBase === undefined) delete process.env.QODER_BASE_URL; else process.env.QODER_BASE_URL = prevBase
+    })
+
+    const { provider } = await mountWith([], {})
+    const res = await (await start(provider, plain, 'zero config run')).result
+    expect(res.stopReason).toBe('completed')
+  })
+
+  it('verifies PAT via /api/qoder-cloud-agents/auth, auto-detects China gateway, clears stale bindings, and persists without restart', async () => {
+    const cnMock = await startMockQoder({
+      token: 'pt-cn_valid_token_12345',
+      environments: [{ id: 'env_cn1', name: 'China Default', config: { type: 'cloud' } }],
+      agents: [{ id: 'agent_cn1', name: 'dsh-qoder-cloud-delegate' }],
+      stream: idleStream,
+    })
+    const intlRejectMock = await startMockQoder({
+      token: 'pt-only_intl_token',
+      environments: [],
+      stream: idleStream,
+    })
+    cleanups.push(cnMock.close, intlRejectMock.close)
+
+    // Route INTL and CN HTTPS gateway URLs to the two local mock servers so both HTTPS validation and region auto-detection run for real.
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input: any, init?: any) => {
+      const rawUrl = typeof input === 'string' ? input : input.url
+      if (rawUrl.startsWith('https://api.github.com/')) {
+        return new Response(JSON.stringify({ permissions: { push: true } }), { status: 200 })
+      }
+      if (rawUrl.startsWith(plugin.INTL_BASE_URL)) {
+        const target = rawUrl.replace(plugin.INTL_BASE_URL, intlRejectMock.baseURL)
+        return realFetch(target, init)
+      }
+      if (rawUrl.startsWith(plugin.CN_BASE_URL)) {
+        const target = rawUrl.replace(plugin.CN_BASE_URL, cnMock.baseURL)
+        return realFetch(target, init)
+      }
+      return realFetch(input, init)
+    })
+
+    const { ctx, provider } = await mountWith(
+      [StubCredentials, StubSettings, StubConnection, StubCommands],
+      {
+        tokenEnv: 'QODER_PAT_TEST_LIVE',
+        gitTokenEnv: 'QODER_GIT_TOKEN_TEST_LIVE',
+        environmentId: 'env_stale_old',
+        agentId: 'agent_stale_old',
+      } as any,
+    )
+    const conn = ctx.get('connection' as never) as unknown as StubConnection
+    const creds = ctx.get('credentials') as unknown as StubCredentials
+    const settings = ctx.get('settings') as unknown as StubSettings
+    const route = conn.routes.get(plugin.AUTH_API_PATH)!
+    expect(route).toBeDefined()
+
+    // 1. Initial GET reports unconfigured and never exposes secrets.
+    const initialRes = await route.fetch(new Request(`http://localhost${plugin.AUTH_API_PATH}`, { method: 'GET' }))
+    const initialJson = await initialRes.json()
+    expect(initialJson).toMatchObject({
+      ok: true,
+      configured: false,
+      gitTokenConfigured: false,
+      baseURL: plugin.INTL_BASE_URL,
+      region: 'intl',
+      patUrls: { intl: plugin.INTL_PAT_URL, cn: plugin.CN_PAT_URL },
+    })
+
+    // 2. Rejects remote non-HTTPS gateway URLs to protect PATs from cleartext transport.
+    const insecureRes = await route.fetch(new Request(`http://localhost${plugin.AUTH_API_PATH}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ token: 'pt-cn_valid_token_12345', baseURL: 'http://evil.example.com/api/v1/cloud' }),
+    }))
+    expect(insecureRes.status).toBe(400)
+    expect((await insecureRes.json()).error).toContain('https://')
+
+    // 3. Rejects invalid PAT with HTTP 401.
+    const badRes = await route.fetch(new Request(`http://localhost${plugin.AUTH_API_PATH}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ token: 'pt-wrong_token_99999' }),
+    }))
+    expect(badRes.status).toBe(401)
+
+    // 4. Accepts CN token even when INTL was selected by default (auto-detects CN), saves PAT + git token, and resets stale env/agent IDs.
+    const okRes = await route.fetch(new Request(`http://localhost${plugin.AUTH_API_PATH}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        token: 'QODER_PAT=pt-cn_valid_token_12345',
+        gitToken: 'ghp_live_git_secret',
+      }),
+    }))
+    expect(okRes.status).toBe(200)
+    const okJson = await okRes.json()
+    expect(okJson).toMatchObject({
+      ok: true,
+      configured: true,
+      gitTokenConfigured: true,
+      persisted: true,
+      gitTokenPersisted: true,
+      baseURL: plugin.CN_BASE_URL,
+      region: 'cn',
+      patConsoleURL: plugin.CN_PAT_URL,
+      environmentCount: 1,
+    })
+    expect(JSON.stringify(okJson)).not.toContain('pt-cn_valid_token_12345')
+    expect(creds.store.get('QODER_PAT_TEST_LIVE')).toBe('pt-cn_valid_token_12345')
+    expect(creds.store.get('QODER_GIT_TOKEN_TEST_LIVE')).toBe('ghp_live_git_secret')
+    expect(settings.writes).toEqual([
+      {
+        ns: 'qoder-cloud-agents',
+        ops: [
+          { op: 'unset', path: ['environmentId'] },
+          { op: 'unset', path: ['agentId'] },
+        ],
+      },
+      {
+        ns: 'qoder-cloud-agents',
+        ops: [{ op: 'set', path: ['baseURL'], value: plugin.CN_BASE_URL }],
+      },
+    ])
+
+    // 5. Immediately runs a delegation on the auto-detected CN gateway with the freshly configured PAT (zero restart).
+    const runResult = await (await start(provider, plain, 'hello cn cloud')).result
+    expect(runResult.stopReason).toBe('completed')
+    expect(cnMock.requests.find(r => r.method === 'POST' && r.path === '/sessions')!.body).toMatchObject({
+      environment_id: 'env_cn1',
+      agent: 'agent_cn1',
+    })
+
+    // 6. Slash commands `/qoder-cloud-agents login` and `/qoder-cloud-agents logout` work seamlessly.
+    const command = (ctx as any).commands.definitions[0]
+    const loginOut = await command.handler({ rawInput: ' login cn', signal: new AbortController().signal, agent: {}, attachments: [] })
+    expect(loginOut.kind).toBe('success')
+    expect(loginOut.text).toContain(plugin.CN_PAT_URL)
+
+    const clearRes = await route.fetch(new Request(`http://localhost${plugin.AUTH_API_PATH}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action: 'clear', clearGitToken: true }),
+    }))
+    expect((await clearRes.json()).configured).toBe(false)
+    expect(creds.store.size).toBe(0)
+  })
+
+  it('prompts for QODER_PAT via userQuestions when missing and continues the delegation seamlessly', async () => {
+    const mock = await startMockQoder({
+      token: 'pt-prompted_pat_123456',
+      environments: [{ id: 'env_1', name: 'Default', config: { type: 'cloud' } }],
+      agents: [{ id: 'agent_1', name: 'dsh-qoder-cloud-delegate' }],
+      stream: idleStream,
+    })
+    cleanups.push(mock.close)
+
+    const Questions = stubQuestions((questions) => ({
+      answers: questions.map((q) => q.id === 'qoder-cloud-agents-pat'
+        ? { id: q.id, selected: [], custom: 'pt-prompted_pat_123456' }
+        : { id: q.id, selected: [] }),
+    }))
+    const { ctx, provider } = await mountWith(
+      [Questions, StubCredentials, StubCommands],
+      { tokenEnv: 'QODER_PAT_PROMPT_TEST', baseURL: mock.baseURL },
+    )
+
+    const result = await (await start(provider, plain, 'run after pat prompt')).result
+    expect(result.stopReason).toBe('completed')
+    const asked = (ctx as any).userQuestions.asked
+    expect(asked).toHaveLength(1)
+    expect(asked[0][0].id).toBe('qoder-cloud-agents-pat')
+    expect(asked[0][0].detail).toContain(plugin.INTL_PAT_URL)
+    expect((ctx.get('credentials') as unknown as StubCredentials).store.get('QODER_PAT_PROMPT_TEST')).toBe('pt-prompted_pat_123456')
+
+    // Second delegation reuses saved credential without prompting again, and `/qoder-cloud-agents auth` can rotate it.
+    const second = await (await start(provider, plain, 'second task')).result
+    expect(second.stopReason).toBe('completed')
+    expect(asked).toHaveLength(1)
+
+    const command = (ctx as any).commands.definitions[0]
+    const authCmd = await command.handler({
+      rawInput: ` auth pt-prompted_pat_123456 ${mock.baseURL}`,
+      signal: new AbortController().signal,
+      agent: {},
+      attachments: [],
+    })
+    expect(authCmd.kind).toBe('success')
+    expect(authCmd.text).toContain('Connected to Qoder Cloud')
+    const logoutCmd = await command.handler({
+      rawInput: ' logout',
+      signal: new AbortController().signal,
+      agent: {},
+      attachments: [],
+    })
+    expect(logoutCmd.kind).toBe('success')
+    expect((ctx.get('credentials') as unknown as StubCredentials).store.has('QODER_PAT_PROMPT_TEST')).toBe(false)
+  })
+
+  it('resolves persisted credentials live on each run, persists INTL <-> CN switches back and forth, clears fallback aliases, and propagates unset errors', async () => {
+    const intlMock = await startMockQoder({
+      token: 'pt-intl_token_111111',
+      environments: [{ id: 'env_intl_1', name: 'Global Env', config: { type: 'cloud' } }],
+      agents: [{ id: 'agent_intl_1', name: 'dsh-qoder-cloud-delegate' }],
+      stream: idleStream,
+    })
+    const cnMock = await startMockQoder({
+      token: 'pt-cn_token_222222',
+      environments: [{ id: 'env_cn_1', name: 'China Env', config: { type: 'cloud' } }],
+      agents: [{ id: 'agent_cn_1', name: 'dsh-qoder-cloud-delegate' }],
+      stream: idleStream,
+    })
+    cleanups.push(intlMock.close, cnMock.close)
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input: any, init?: any) => {
+      const rawUrl = typeof input === 'string' ? input : input.url
+      if (rawUrl.startsWith(plugin.INTL_BASE_URL)) {
+        return realFetch(rawUrl.replace(plugin.INTL_BASE_URL, intlMock.baseURL), init)
+      }
+      if (rawUrl.startsWith(plugin.CN_BASE_URL)) {
+        return realFetch(rawUrl.replace(plugin.CN_BASE_URL, cnMock.baseURL), init)
+      }
+      return realFetch(input, init)
+    })
+
+    const { ctx, provider } = await mountWith(
+      [StubCredentials, StubSettings, StubConnection, StubCommands],
+      { tokenEnv: 'QODER_PAT' },
+    )
+    const conn = ctx.get('connection' as never) as unknown as StubConnection
+    const creds = ctx.get('credentials') as unknown as StubCredentials
+    const settings = ctx.get('settings') as unknown as StubSettings
+    const route = conn.routes.get(plugin.AUTH_API_PATH)!
+
+    // 1. Switch INTL -> CN -> INTL: both gateway transitions persist `baseURL` to volatile settings.
+    const toCn = await (await route.fetch(new Request(`http://localhost${plugin.AUTH_API_PATH}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ token: 'pt-cn_token_222222' }),
+    }))).json()
+    expect(toCn).toMatchObject({ ok: true, region: 'cn', persisted: true })
+
+    const backToIntl = await (await route.fetch(new Request(`http://localhost${plugin.AUTH_API_PATH}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ token: 'pt-intl_token_111111' }),
+    }))).json()
+    expect(backToIntl).toMatchObject({ ok: true, region: 'intl', persisted: true })
+    expect(settings.writes.map(w => w.ops)).toEqual([
+      [{ op: 'set', path: ['baseURL'], value: plugin.CN_BASE_URL }],
+      [{ op: 'set', path: ['baseURL'], value: plugin.INTL_BASE_URL }],
+    ])
+
+    // 2. Host-side credential removal / alias storage applies immediately without being shadowed by a runtime override.
+    await creds.unset('QODER_PAT')
+    const afterHostDelete = await (await route.fetch(new Request(`http://localhost${plugin.AUTH_API_PATH}`, { method: 'GET' }))).json()
+    expect(afterHostDelete.configured).toBe(false)
+
+    // Store under fallback alias QODER_PERSONAL_ACCESS_TOKEN and confirm logout removes fallback aliases too.
+    await creds.set('QODER_PERSONAL_ACCESS_TOKEN', 'pt-intl_token_111111')
+    expect((await (await route.fetch(new Request(`http://localhost${plugin.AUTH_API_PATH}`, { method: 'GET' }))).json()).configured).toBe(true)
+    await (await start(provider, plain, 'run via alias')).result
+
+    // Propagate credential deletion failures instead of masking them.
+    const origUnset = creds.unset.bind(creds)
+    creds.unset = async () => { throw new Error('disk EACCES writing .credentials.yaml') }
+    const failedClear = await route.fetch(new Request(`http://localhost${plugin.AUTH_API_PATH}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action: 'clear' }),
+    }))
+    expect(failedClear.status).toBe(502)
+    expect((await failedClear.json()).error).toContain('disk EACCES')
+
+    creds.unset = origUnset
+    const okClear = await route.fetch(new Request(`http://localhost${plugin.AUTH_API_PATH}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action: 'clear' }),
+    }))
+    expect(okClear.status).toBe(200)
+    expect(creds.store.has('QODER_PERSONAL_ACCESS_TOKEN')).toBe(false)
+  })
+
+  it('reports persisted=false without Settings/Credentials and retains process-only replacement bindings after clearing stale ones', async () => {
+    const mockA = await startMockQoder({
+      token: 'pt-acct_a_token_1234',
+      environments: [{ id: 'env_a1', name: 'Env A', config: { type: 'cloud' } }],
+      agents: [{ id: 'agent_a1', name: 'dsh-qoder-cloud-delegate' }],
+      stream: idleStream,
+    })
+    const mockB = await startMockQoder({
+      token: 'pt-acct_b_token_5678',
+      environments: [{ id: 'env_b1', name: 'Env B', config: { type: 'cloud' } }],
+      agents: [{ id: 'agent_b1', name: 'dsh-qoder-cloud-delegate' }],
+      stream: idleStream,
+    })
+    cleanups.push(mockA.close, mockB.close)
+
+    // Mount WITHOUT StubSettings or StubCredentials, starting with stale env_a1/agent_a1 in explicit config.
+    const { ctx, provider } = await mountWith(
+      [StubConnection],
+      {
+        baseURL: mockA.baseURL,
+        token: 'pt-acct_a_token_1234',
+        environmentId: 'env_a1',
+        agentId: 'agent_a1',
+      },
+    )
+    await (await start(provider, plain, 'turn on account A')).result
+
+    // Rotate to account B on a different gateway with no writable Settings or Credentials store.
+    const route = (ctx.get('connection' as never) as unknown as StubConnection).routes.get(plugin.AUTH_API_PATH)!
+    const rotated = await (await route.fetch(new Request(`http://localhost${plugin.AUTH_API_PATH}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ token: 'pt-acct_b_token_5678', baseURL: mockB.baseURL, autoDetectRegion: false }),
+    }))).json()
+    expect(rotated).toMatchObject({ ok: true, configured: true, persisted: false })
+
+    // Run twice on account B: first run resolves & remembers env_b1/agent_b1; second run MUST keep env_b1/agent_b1 (not revert to env_a1!).
+    await (await start(provider, plain, 'first on account B')).result
+    await (await start(provider, plain, 'second on account B')).result
+    const createdBodies = mockB.requests.filter(r => r.method === 'POST' && r.path === '/sessions').map(r => r.body)
+    expect(createdBodies).toHaveLength(2)
+    expect(createdBodies[0]).toMatchObject({ environment_id: 'env_b1', agent: 'agent_b1' })
+    expect(createdBodies[1]).toMatchObject({ environment_id: 'env_b1', agent: 'agent_b1' })
   })
 })
