@@ -25,7 +25,7 @@ import {
   type ResolvedRetryPolicy,
   type StreamChunk,
 } from '@deepseek-ai/dsh-llm'
-import { delay, type QoderCloudClient, type SessionEvent, type SessionResource } from './client.ts'
+import { type QoderCloudClient, type SessionEvent, type SessionResource } from './client.ts'
 import { detectRepository, type LocalRepository } from './git.ts'
 import { checkGitHubAccess } from './github.ts'
 import { repositoryResource } from './run.ts'
@@ -179,8 +179,12 @@ const CLOUD_MODEL_DESCRIPTION = '仅供云端模式使用：请在新会话打�
 
 /** The `qoder-cloud-agents` route. */
 export class QoderCloudAdapter extends LlmAdapter {
-  /** Same-process fallback when a turn failed before recording its replay state. */
-  private readonly remoteByDshSession = new Map<string, string>()
+  /**
+   * Same-process fallback when a turn failed before recording its replay state.
+   * Retains `preamble` until the initial `sendEvents` succeeds so retrying a
+   * failed first send still delivers workspace mounting instructions.
+   */
+  private readonly remoteByDshSession = new Map<string, { id: string; preamble?: string }>()
 
   constructor(private readonly options: CloudModeOptions) {
     super()
@@ -220,16 +224,20 @@ export class QoderCloudAdapter extends LlmAdapter {
     if (typeof client === 'string') throw new LlmError(`Qoder Cloud: ${client}`, 'AUTH')
 
     const sessionKey = options.sessionId as string | undefined
-    let remoteSessionId = replay?.remoteSessionId ?? (sessionKey === undefined ? undefined : this.remoteByDshSession.get(sessionKey))
+    const cached = sessionKey === undefined ? undefined : this.remoteByDshSession.get(sessionKey)
+    let remoteSessionId = replay?.remoteSessionId ?? cached?.id
+    let pendingPreamble = replay === undefined ? cached?.preamble : undefined
     const writer = new ChunkWriter()
-    let text = input
     if (remoteSessionId === undefined) {
       const created = await this.createRemoteSession(client, sessionKey, signal)
       remoteSessionId = created.id
-      text = `${created.preamble}\n\n---\n\n${input}`
+      pendingPreamble = created.preamble
+      if (sessionKey !== undefined) {
+        this.remoteByDshSession.set(sessionKey, { id: remoteSessionId, preamble: pendingPreamble })
+      }
       if (created.notes.length > 0) yield* writer.reasoning(created.notes.join('\n'))
     }
-    if (sessionKey !== undefined) this.remoteByDshSession.set(sessionKey, remoteSessionId)
+    const text = pendingPreamble === undefined ? input : `${pendingPreamble}\n\n---\n\n${input}`
 
     let posted
     try {
@@ -237,6 +245,7 @@ export class QoderCloudAdapter extends LlmAdapter {
     } catch (error: unknown) {
       throw toLlmError(error, 'Qoder Cloud refused the message')
     }
+    if (sessionKey !== undefined) this.remoteByDshSession.set(sessionKey, { id: remoteSessionId })
     const id = remoteSessionId
     const onAbort = (): void => { void client.cancelSession(id, AbortSignal.timeout(10_000)).catch(() => {}) }
     signal.addEventListener('abort', onAbort, { once: true })
@@ -324,50 +333,44 @@ export class QoderCloudAdapter extends LlmAdapter {
     writer: ChunkWriter,
     signal: AbortSignal,
   ): AsyncIterable<StreamChunk> {
-    let lastEventId = lastPosted
-    let failures = 0
     let errorMessage: string | undefined
     let wroteText = false
     const pendingTools = new Map<string, string>()
-    for (;;) {
-      try {
-        for await (const event of client.streamEvents(remoteSessionId, lastEventId, signal)) {
-          failures = 0
-          if (event.id !== undefined) lastEventId = event.id
-          const chunks = this.render(event, writer, pendingTools)
-          if (event.type === 'agent.message' && chunks.length > 0) wroteText = true
-          yield* chunks
-          if (event.type === 'session.error') errorMessage = event.error?.message ?? errorMessage
-          if (event.type === 'session.status_idle') {
-            const reason = event.stop_reason?.type ?? 'end_turn'
-            if (reason === 'requires_action') {
-              await this.answerPause(client, remoteSessionId, event.stop_reason?.event_ids ?? [], pendingTools, signal)
-              continue
-            }
-            if (reason === 'end_turn' || reason === 'max_tokens') {
-              if (!wroteText) yield* writer.text('(the cloud agent ended the turn without a message)')
-              yield { type: 'usage', usage: ZERO_USAGE }
-              yield {
-                type: 'finish',
-                reason: reason === 'max_tokens' ? { kind: 'max-tokens' } : { kind: 'stop' },
-                replayState: { response: { remoteSessionId } satisfies CloudReplay },
-              }
-              return
-            }
-            throw new LlmError(
-              errorMessage ?? `Qoder Cloud turn ended with ${reason} (session ${remoteSessionId})`,
-              reason === 'cancelled' ? 'REMOTE_CANCELLED' : 'REMOTE_AGENT_ERROR',
-            )
+    try {
+      for await (const event of client.followSessionEvents(remoteSessionId, lastPosted, signal, { maxFailures: MAX_STREAM_FAILURES })) {
+        const chunks = this.render(event, writer, pendingTools)
+        if (event.type === 'agent.message' && chunks.length > 0) wroteText = true
+        yield* chunks
+        if (event.type === 'session.error') errorMessage = event.error?.message ?? errorMessage
+        if (event.type === 'session.status_idle') {
+          const reason = event.stop_reason?.type ?? 'end_turn'
+          if (reason === 'requires_action') {
+            await this.answerPause(client, remoteSessionId, event.stop_reason?.event_ids ?? [], pendingTools, signal)
+            continue
           }
-          if (event.type === 'session.status_terminated' || event.type === 'session.deleted') {
-            throw new LlmError(errorMessage ?? `Qoder Cloud session ${remoteSessionId} was terminated`, 'REMOTE_TERMINATED')
+          if (reason === 'end_turn' || reason === 'max_tokens') {
+            if (!wroteText) yield* writer.text('(the cloud agent ended the turn without a message)')
+            yield { type: 'usage', usage: ZERO_USAGE }
+            yield {
+              type: 'finish',
+              reason: reason === 'max_tokens' ? { kind: 'max-tokens' } : { kind: 'stop' },
+              replayState: { response: { remoteSessionId } satisfies CloudReplay },
+            }
+            return
           }
+          throw new LlmError(
+            errorMessage ?? `Qoder Cloud turn ended with ${reason} (session ${remoteSessionId})`,
+            reason === 'cancelled' ? 'REMOTE_CANCELLED' : 'REMOTE_AGENT_ERROR',
+          )
         }
-      } catch (error: unknown) {
-        if (error instanceof LlmError || signal.aborted) throw error
-        if (++failures >= MAX_STREAM_FAILURES) throw toLlmError(error, 'Qoder Cloud stream failed')
+        if (event.type === 'session.status_terminated' || event.type === 'session.deleted') {
+          throw new LlmError(errorMessage ?? `Qoder Cloud session ${remoteSessionId} was terminated`, 'REMOTE_TERMINATED')
+        }
       }
-      await delay(Math.min(1_000 * 2 ** failures, 15_000), signal)
+      throw new LlmError(`Qoder Cloud session ${remoteSessionId}: event stream ended before turn completion`, 'REMOTE_AGENT_ERROR')
+    } catch (error: unknown) {
+      if (error instanceof LlmError || signal.aborted) throw error
+      throw toLlmError(error, 'Qoder Cloud stream failed')
     }
   }
 

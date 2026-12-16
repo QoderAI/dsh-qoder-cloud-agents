@@ -78,9 +78,14 @@ window.__ModuleLoader__.load({
         const snapshots = new Map()
         const modeOf = (sessionId) => {
           const summary = ctx.sessions.list.getSnapshot().byId[sessionId]
-          const preset = summary && summary.projectionValues ? summary.projectionValues.agentPreset : undefined
+          const values = summary && summary.projectionValues ? summary.projectionValues : undefined
+          const preset = values ? values.agentPreset : undefined
           const state = preset === PRESET ? 'on' : 'off'
-          const blank = summary !== undefined && summary.blank === true
+          const blank = summary !== undefined && (
+            values && typeof values.agentPresetSelectable === 'boolean'
+              ? values.agentPresetSelectable
+              : summary.blank === true
+          )
           const previous = snapshots.get(sessionId)
           if (previous !== undefined && previous.state === state && previous.blank === blank) return previous
           const next = { state, blank }

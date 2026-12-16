@@ -2,12 +2,15 @@ import { execFileSync } from 'node:child_process'
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { Context } from '@deepseek-ai/cordis'
+import { Context, Service } from '@deepseek-ai/cordis'
 import { LlmError, type GenerateOptions, type RequestMessage, type StreamChunk } from '@deepseek-ai/dsh-llm'
+import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
+import SubagentRuntime from '@deepseek-ai/dsh-subagent'
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest'
 import { QoderCloudClient } from '../src/client.ts'
-import { QoderCloudAdapter, splitHistory, type CloudModeOptions } from '../src/cloud-mode.ts'
+import { CLOUD_MODEL, CLOUD_PRESET_ID, CLOUD_PROVIDER, QoderCloudAdapter, splitHistory, type CloudModeOptions } from '../src/cloud-mode.ts'
 import * as route from '../src/cloud-route.ts'
+import * as plugin from '../src/index.ts'
 import { TargetResolver } from '../src/target.ts'
 import { startMockQoder, type StreamContext } from './mock-server.ts'
 
@@ -202,6 +205,68 @@ describe('qoder-cloud-agents adapter', () => {
     })])
     expect(adapter.providerInfo('qoder-cloud-agents')).toEqual({ id: 'qoder-cloud-agents', name: 'Qoder Cloud Agents' })
   })
+
+  it('reconciles missed SSE session.status_idle events via REST listSessionEvents', async () => {
+    const mock = await startMockQoder({
+      stream: async (s) => {
+        s.emit({ type: 'session.status_running' })
+        // Simulate proxy buffering / silent SSE where events land in durable session history only.
+        s.persistOnly({ type: 'agent.message', content: [{ type: 'text', text: 'Reconciled from REST.' }] })
+        s.persistOnly({ type: 'session.status_idle', stop_reason: { type: 'end_turn' } })
+        await new Promise(() => {})
+      },
+    })
+    cleanups.push(mock.close)
+    const adapter = adapterFor(mock.baseURL, {
+      repository: 'none',
+      client: async () => new QoderCloudClient({ baseURL: mock.baseURL, token: 'pt-test', streamReconcileIntervalMs: 50 }),
+    })
+    const chunks = await collect(adapter.stream(options([system, user('u1', 'ping')])))
+    expect(texts(chunks, 'text')).toEqual(['Reconciled from REST.'])
+    expect(chunks.at(-1)).toEqual({ type: 'finish', reason: { kind: 'stop' }, replayState: { response: { remoteSessionId: 'sess_1' } } })
+  })
+
+  it('retains the repository preamble when retrying after a failed first sendEvents', async () => {
+    stubGitHub()
+    let failSend = true
+    const realFetch = globalThis.fetch
+    const mock = await startMockQoder({
+      stream: async (s) => {
+        s.emit({ type: 'agent.message', content: [{ type: 'text', text: 'Recovered on retry.' }] })
+        s.emit({ type: 'session.status_idle', stop_reason: { type: 'end_turn' } })
+      },
+    })
+    cleanups.push(mock.close)
+    const adapter = adapterFor(mock.baseURL, {
+      client: async () => new QoderCloudClient({
+        baseURL: mock.baseURL,
+        token: 'pt-test',
+        maxRetries: 0,
+        fetch: async (input: any, init?: any) => {
+          const url = typeof input === 'string' ? input : input.url
+          if (failSend && url.endsWith('/sessions/sess_1/events') && (init?.method ?? 'GET') === 'POST') {
+            failSend = false
+            return new Response(
+              JSON.stringify({ type: 'error', error: { type: 'api_error', message: 'temporary gateway error' } }),
+              { status: 502, headers: { 'content-type': 'application/json' } },
+            )
+          }
+          return realFetch(input, init)
+        },
+      }),
+    })
+
+    await expect(collect(adapter.stream(options([system, user('u1', 'fix the tests')])))).rejects.toThrow('temporary gateway error')
+    const chunks = await collect(adapter.stream(options([
+      system,
+      user('u1', 'fix the tests'),
+      { id: 'r1', role: 'user', content: [], source: { kind: 'retry' } } as unknown as RequestMessage,
+    ])))
+    expect(texts(chunks, 'text')).toEqual(['Recovered on retry.'])
+    expect(mock.requests.filter(r => r.method === 'POST' && r.path === '/sessions')).toHaveLength(1)
+    expect(mock.posted).toHaveLength(1)
+    expect(mock.posted[0].content[0].text).toMatch(/^You are working in a Qoder Cloud sandbox[\s\S]*mounted at `\/data\/workspace\/widgets`[\s\S]*---\n\nfix the tests$/)
+  })
 })
 
 describe('cloud-route preset plugin', () => {
@@ -223,5 +288,180 @@ describe('cloud-route preset plugin', () => {
     const resolved = await (ctx as any).waterfall('system-prompt/assemble', assembly, {}, async () => assembly)
     expect(resolved.variables).toEqual({ provider: 'qoder-cloud-agents', model: 'agent', cwd: '/w' })
     await ctx.fiber.dispose()
+  })
+
+  it('pins agent.model before step preparation for dsh 0.2.2+ / 0.3+ agent-loop compatibility', async () => {
+    const ctx = new Context()
+    await ctx.plugin(route)
+
+    let currentSelection: { provider: string; model: string; reasoningEffort?: string } | undefined = {
+      provider: 'deepseek-official',
+      model: 'deepseek-reasoner',
+      reasoningEffort: 'high',
+    }
+    const selections: { provider: string; model: string; reasoningEffort?: string }[] = []
+    const fakeAgent = {
+      model: {
+        current: () => currentSelection,
+        select: (next: { provider: string; model: string; reasoningEffort?: string }) => {
+          currentSelection = { ...next }
+          selections.push(currentSelection)
+        },
+      },
+    }
+
+    // Recomposed blank session wakes into `running` before preStep reads `agent.model.current()`.
+    ;(ctx as any).emit('agent/status', { agent: fakeAgent, status: 'running' })
+    expect(currentSelection).toEqual({ provider: CLOUD_PROVIDER, model: CLOUD_MODEL })
+    expect(selections).toEqual([{ provider: CLOUD_PROVIDER, model: CLOUD_MODEL }])
+
+    // Step preparation now fixes `selection = fakeAgent.model.current()`, and `agent/request` must agree with it.
+    const fixed = fakeAgent.model.current()!
+    const resolved = await (ctx as any).waterfall(
+      'agent/request',
+      { agent: fakeAgent, turn: 1, step: 1, signal: new AbortController().signal },
+      async () => ({ ...fixed, maxTokens: 8192, temperature: 0.1 }),
+    )
+    expect(resolved).toEqual({ provider: CLOUD_PROVIDER, model: CLOUD_MODEL, temperature: 0.1 })
+    expect(resolved.provider).toBe(fixed.provider)
+    expect(resolved.model).toBe(fixed.model)
+    expect(resolved.reasoningEffort).toBe(fixed.reasoningEffort)
+
+    // Even if a user picks a local model between turns, inbox insertion / running status re-pins to cloud.
+    fakeAgent.model.select({ provider: 'deepseek-official', model: 'deepseek-chat', reasoningEffort: 'medium' })
+    ;(ctx as any).emit('agent/inbox/inserted', { agent: fakeAgent, message: {} })
+    expect(fakeAgent.model.current()).toEqual({ provider: CLOUD_PROVIDER, model: CLOUD_MODEL })
+
+    await ctx.fiber.dispose()
+  })
+})
+
+describe('dsh 0.3 host integration (agents.get & agent-preset/selected)', () => {
+  it('resolves live root agents without agents.roots() and syncs model selection on preset toggle', async () => {
+    stubGitHub()
+    const mock = await startMockQoder({
+      environments: [
+        { id: 'env_1', name: 'Cloud A', config: { type: 'cloud' } },
+        { id: 'env_2', name: 'Cloud B', config: { type: 'cloud' } },
+      ],
+      agents: [{ id: 'agent_1', name: 'dsh-qoder-cloud-delegate' }],
+      stream: async (s) => {
+        s.emit({ type: 'agent.message', content: [{ type: 'text', text: 'Cloud task done.' }] })
+        s.emit({ type: 'session.status_idle', stop_reason: { type: 'end_turn' } })
+      },
+    })
+    cleanups.push(mock.close)
+
+    let selectedModel: { provider: string; model: string; reasoningEffort?: unknown } = {
+      provider: 'deepseek-official',
+      model: 'deepseek-chat',
+      reasoningEffort: 'high',
+    }
+    const liveAgent = {
+      id: 'session-dsh03',
+      session: { id: 'session-dsh03', header: { id: 'session-dsh03', cwd: repo } },
+      model: {
+        current: () => selectedModel,
+        select: (next: { provider: string; model: string; reasoningEffort?: unknown }) => {
+          selectedModel = { ...next }
+        },
+      },
+    }
+    const subagent = {
+      id: 'session-sub',
+      session: { id: 'session-sub', header: { id: 'session-sub', cwd: repo, origin: 'subagent' } },
+    }
+
+    class Dsh03Agents extends Service {
+      constructor(ctx: Context) { super(ctx, 'agents') }
+      get(id: string) {
+        if (id === liveAgent.id) return liveAgent
+        if (id === subagent.id) return subagent
+        return undefined
+      }
+      list() { return [liveAgent, subagent] }
+    }
+    class StubDefaultModel extends Service {
+      constructor(ctx: Context) { super(ctx, 'agentDefaultModel') }
+      currentSelection() {
+        return { provider: 'deepseek-official', model: 'deepseek-chat', reasoningEffort: 'high' }
+      }
+    }
+    class StubLlm extends Service {
+      adapter: QoderCloudAdapter | undefined
+      constructor(ctx: Context) { super(ctx, 'llm') }
+      registerAdapter(_providers: string[], adapter: QoderCloudAdapter) {
+        this.adapter = adapter
+        return () => {}
+      }
+    }
+    const askedAgents: unknown[] = []
+    class StubQuestions extends Service {
+      constructor(ctx: Context) { super(ctx, 'userQuestions') }
+      async ask(req: { agent: unknown; questions: any[] }) {
+        askedAgents.push(req.agent)
+        return { answers: req.questions.map(q => ({ id: q.id, selected: ['Cloud B · env_2'] })) }
+      }
+    }
+
+    class FixtureWorkingDirectory extends Service {
+      constructor(ctx: Context) { super(ctx, 'workingDirectory') }
+      get(session?: { header?: { cwd?: string } }) { return session?.header?.cwd ?? repo }
+    }
+
+    const ctx = new Context()
+    await ctx.plugin(SessionProjectionRegistry)
+    await ctx.plugin(FixtureWorkingDirectory)
+    await ctx.plugin(SubagentRuntime)
+    await ctx.plugin(Dsh03Agents)
+    await ctx.plugin(StubDefaultModel)
+    await ctx.plugin(StubLlm)
+    await ctx.plugin(StubQuestions)
+    const fiber = await ctx.plugin(plugin, { token: 'pt-test', baseURL: mock.baseURL, gitTokenEnv: 'QODER_GIT_TOKEN_UNSET' })
+    cleanups.push(() => fiber.dispose())
+
+    // Toggling Cloud Mode ON pins the blank session's model; toggling OFF restores the default model.
+    ;(ctx as any).emit('agent-preset/selected', liveAgent.id, CLOUD_PRESET_ID)
+    expect(selectedModel).toEqual({ provider: CLOUD_PROVIDER, model: CLOUD_MODEL })
+    ;(ctx as any).emit('agent-preset/selected', liveAgent.id, 'standard')
+    expect(selectedModel).toEqual({ provider: 'deepseek-official', model: 'deepseek-chat', reasoningEffort: 'high' })
+    ;(ctx as any).emit('agent-preset/selected', liveAgent.id, CLOUD_PRESET_ID)
+    expect(selectedModel).toEqual({ provider: CLOUD_PROVIDER, model: CLOUD_MODEL })
+
+    // Running a cloud turn resolves both `cwd` (repo mount) and `asker` (interactive env question) via `agents.get()`.
+    const adapter = (ctx.get('llm') as unknown as StubLlm).adapter!
+    const chunks = await collect(adapter.stream(options([system, user('u1', 'run in cloud')], {
+      sessionId: liveAgent.id as GenerateOptions['sessionId'],
+    })))
+    expect(texts(chunks, 'text')).toEqual(['Cloud task done.'])
+    expect(askedAgents).toEqual([liveAgent])
+    const created = mock.requests.find(r => r.method === 'POST' && r.path === '/sessions')!.body
+    expect(created).toMatchObject({
+      environment_id: 'env_2',
+      agent: 'agent_1',
+      resources: [{ type: 'github_repository', url: 'https://github.com/acme/widgets.git' }],
+    })
+
+    // Reentrant Session.append guard (dsh 0.3 emits `agent-preset/selected` inside `Session.append` observer pass):
+    // model selection defers cleanly by one microtask instead of failing.
+    let appending = true
+    const reentrantAgent = {
+      id: 'session-reentrant',
+      session: { id: 'session-reentrant', header: { id: 'session-reentrant', cwd: repo } },
+      model: {
+        current: () => selectedModel,
+        select: (next: { provider: string; model: string; reasoningEffort?: unknown }) => {
+          if (appending) throw new Error('session append cannot reenter while another append is being published')
+          selectedModel = { ...next }
+        },
+      },
+    }
+    const origGet = (ctx.get('agents') as any).get
+    ;(ctx.get('agents') as any).get = (id: string) => (id === 'session-reentrant' ? reentrantAgent : origGet(id))
+    selectedModel = { provider: 'deepseek-official', model: 'deepseek-chat', reasoningEffort: 'high' }
+    ;(ctx as any).emit('agent-preset/selected', 'session-reentrant', CLOUD_PRESET_ID)
+    appending = false
+    await Promise.resolve()
+    expect(selectedModel).toEqual({ provider: CLOUD_PROVIDER, model: CLOUD_MODEL })
   })
 })

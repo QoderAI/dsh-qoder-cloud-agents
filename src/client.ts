@@ -93,12 +93,24 @@ export interface QoderCloudClientOptions {
   fetch?: typeof fetch
   /** Retries for 408 / 429 / 5xx and connection errors on GETs and idempotency-keyed POSTs. */
   maxRetries?: number
+  /** Watchdog interval (ms) for REST event reconciliation when SSE is silent (default 2500 ms). */
+  streamReconcileIntervalMs?: number
 }
+
+export interface FollowSessionEventsOptions {
+  readonly reconcileIntervalMs?: number
+  readonly maxFailures?: number
+}
+
+const DEFAULT_RECONCILE_INTERVAL_MS = 2_500
+const DEFAULT_MAX_STREAM_FAILURES = 6
 
 export class QoderCloudClient {
   private readonly sdk: ManagedClient
+  private readonly streamReconcileIntervalMs: number
 
   constructor(options: QoderCloudClientOptions) {
+    this.streamReconcileIntervalMs = options.streamReconcileIntervalMs ?? DEFAULT_RECONCILE_INTERVAL_MS
     this.sdk = new ManagedClient({
       pat: options.token,
       baseURL: options.baseURL.replace(/\/+$/, ''),
@@ -142,6 +154,16 @@ export class QoderCloudClient {
     return this.call(signal, () => this.sdk.sessions.retrieve(id, {}, { signal: signal ?? null }))
   }
 
+  listSessionEvents(sessionId: string, signal?: AbortSignal, afterId?: string): Promise<CursorPage<SessionEvent>> {
+    return this.call(signal, async () => ({
+      data: await collect(this.sdk.sessions.events.list(
+        sessionId,
+        { limit: 100, ...(afterId ? { after_id: afterId } : {}) },
+        { signal: signal ?? null },
+      )) as unknown as SessionEvent[],
+    }))
+  }
+
   sendEvents(id: string, events: readonly Record<string, unknown>[], signal?: AbortSignal): Promise<{ data: SessionEvent[] }> {
     return this.call(signal, async () => {
       const sent = await this.sdk.sessions.events.send(id, { events: events as unknown as ManagedAgentsEventParamsUnion[] }, post(signal))
@@ -170,7 +192,14 @@ export class QoderCloudClient {
     const stream = await this.call(signal, () => this.sdk.sessions.events.streamEvents(
       id,
       lastEventId === undefined ? {} : { last_event_id: lastEventId },
-      { signal, maxRetries: 0 },
+      {
+        signal,
+        maxRetries: 0,
+        headers: {
+          'Cache-Control': 'no-cache, no-transform',
+          'Accept-Encoding': 'identity',
+        },
+      },
     ))
     try {
       for await (const event of stream) {
@@ -181,6 +210,188 @@ export class QoderCloudClient {
       throw failure(error, signal)
     } finally {
       await stream.close()
+    }
+  }
+
+  /**
+   * Dual-channel session event follower: streams real-time SSE events via
+   * {@link streamEvents} while reconciling committed events via REST
+   * {@link listSessionEvents} whenever SSE stays silent (e.g. fast turns whose
+   * `session.status_idle` frame was buffered or missed across proxy layers) or
+   * disconnects early. Events are deduplicated by `event.id`.
+   */
+  async *followSessionEvents(
+    id: string,
+    initialLastEventId: string | undefined,
+    signal: AbortSignal,
+    options?: FollowSessionEventsOptions,
+  ): AsyncGenerator<SessionEvent> {
+    signal.throwIfAborted()
+    const reconcileIntervalMs = Math.max(25, options?.reconcileIntervalMs ?? this.streamReconcileIntervalMs)
+    const maxFailures = Math.max(1, options?.maxFailures ?? DEFAULT_MAX_STREAM_FAILURES)
+
+    const inner = new AbortController()
+    let closed = false
+    let finished = false
+    let finishedError: unknown
+    let consumerWaiting = false
+    let lastProgressAt = Date.now()
+
+    const queue: SessionEvent[] = []
+    let wake: (() => void) | undefined
+    const notify = (): void => {
+      const fn = wake
+      wake = undefined
+      fn?.()
+    }
+
+    const onCallerAbort = (): void => {
+      if (!inner.signal.aborted) inner.abort(signal.reason)
+      notify()
+    }
+    signal.addEventListener('abort', onCallerAbort, { once: true })
+
+    const seen = new Set<string>()
+    if (typeof initialLastEventId === 'string' && initialLastEventId.length > 0) {
+      seen.add(initialLastEventId)
+    }
+    let sseCursor = initialLastEventId
+    let restCursor = initialLastEventId
+
+    const pushEvent = (event: SessionEvent, advanceRestCursor: boolean): boolean => {
+      if (closed) return false
+      const evId = typeof event.id === 'string' && event.id.length > 0 ? event.id : undefined
+      if (evId !== undefined) {
+        if (seen.has(evId)) {
+          if (advanceRestCursor) restCursor = evId
+          return false
+        }
+        seen.add(evId)
+        sseCursor = evId
+        if (advanceRestCursor) restCursor = evId
+      }
+      lastProgressAt = Date.now()
+      queue.push(event)
+      notify()
+      return true
+    }
+
+    let reconcileInFlight: Promise<number> | undefined
+    let emptyPolls = 0
+    const reconcileFromRest = (): Promise<number> => {
+      if (closed || inner.signal.aborted) return Promise.resolve(0)
+      if (reconcileInFlight !== undefined) return reconcileInFlight
+      const task = (async (): Promise<number> => {
+        const page = await this.listSessionEvents(id, inner.signal, restCursor)
+        let items = page.data
+        if (restCursor !== undefined) {
+          const idx = items.findIndex(e => e.id === restCursor)
+          if (idx >= 0) items = items.slice(idx + 1)
+        }
+        let added = 0
+        for (const item of items) {
+          if (pushEvent(item, true)) added++
+        }
+        if (added > 0) {
+          emptyPolls = 0
+        } else if (++emptyPolls >= 2) {
+          const sess = await this.getSession(id, inner.signal).catch(() => undefined)
+          if (sess?.status === 'terminated') {
+            if (pushEvent({ id: `reconciled_terminated_${id}`, type: 'session.status_terminated' }, false)) {
+              added++
+            }
+          }
+        }
+        return added
+      })().finally(() => {
+        reconcileInFlight = undefined
+      })
+      reconcileInFlight = task
+      return task
+    }
+
+    const sseTask = (async (): Promise<void> => {
+      let failures = 0
+      let emptyEofs = 0
+      while (!closed && !inner.signal.aborted) {
+        let emitted = 0
+        try {
+          for await (const event of this.streamEvents(id, sseCursor, inner.signal)) {
+            failures = 0
+            emptyEofs = 0
+            if (pushEvent(event, false)) emitted++
+          }
+          if (closed || inner.signal.aborted) return
+          const added = await reconcileFromRest().catch(() => 0)
+          if (emitted > 0 || added > 0) {
+            emptyEofs = 0
+          } else {
+            emptyEofs++
+          }
+          await delay(Math.min(1_000 * 2 ** Math.min(emptyEofs, 4), 10_000), inner.signal)
+        } catch (error: unknown) {
+          if (closed || inner.signal.aborted) return
+          const added = await reconcileFromRest().catch(() => 0)
+          if (added > 0) {
+            failures = 0
+            emptyEofs = 0
+          } else if (++failures >= maxFailures) {
+            finishedError = failure(error, signal)
+            finished = true
+            notify()
+            return
+          }
+          await delay(Math.min(1_000 * 2 ** failures, 15_000), inner.signal).catch(() => {})
+        }
+      }
+    })()
+
+    const watchdogTask = (async (): Promise<void> => {
+      const tickMs = Math.max(20, Math.min(reconcileIntervalMs, 250))
+      while (!closed && !inner.signal.aborted && !finished) {
+        try {
+          await delay(tickMs, inner.signal)
+        } catch {
+          return
+        }
+        if (closed || inner.signal.aborted || finished) return
+        if (!consumerWaiting) continue
+        if (Date.now() - lastProgressAt < reconcileIntervalMs) continue
+        lastProgressAt = Date.now()
+        await reconcileFromRest().catch(() => {})
+      }
+    })()
+
+    try {
+      for (;;) {
+        while (queue.length > 0) {
+          consumerWaiting = false
+          const next = queue.shift()!
+          yield next
+        }
+        if (signal.aborted) throw failure(signal.reason ?? new Error('Aborted'), signal)
+        if (finished) {
+          if (finishedError !== undefined) throw finishedError
+          return
+        }
+        consumerWaiting = true
+        lastProgressAt = Date.now()
+        await new Promise<void>((resolve) => {
+          wake = resolve
+          if (queue.length > 0 || finished || signal.aborted) {
+            wake = undefined
+            resolve()
+          }
+        })
+        consumerWaiting = false
+      }
+    } finally {
+      closed = true
+      consumerWaiting = false
+      signal.removeEventListener('abort', onCallerAbort)
+      if (!inner.signal.aborted) inner.abort()
+      notify()
+      await Promise.allSettled([sseTask, watchdogTask])
     }
   }
 
