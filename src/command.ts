@@ -228,7 +228,7 @@ async function auth(deps: CommandDeps, args: readonly string[], signal: AbortSig
       : res.baseURL
   const persistNote = res.persisted
     ? 'Saved to DeepSeek Harness credentials — active immediately, no restart required.'
-    : 'Active immediately for this process (no writable credentials store mounted to persist across restarts).'
+    : 'Warning: active for this process only — credentials or gateway could not be durably saved across restarts.'
   return {
     kind: 'success',
     text: [

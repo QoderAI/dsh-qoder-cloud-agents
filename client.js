@@ -65,6 +65,9 @@ window.__ModuleLoader__.load({
       clipDenied: '未获得剪贴板读取权限，请在下方输入框按 ⌘V / Ctrl+V 直接粘贴',
       needCustomUrl: '请先填写自定义网关 URL',
       needToken: '请输入以 pt- 开头的 Qoder Personal Access Token',
+      warnPatNotPersisted: '注意：Qoder 凭证或站点仅在当前进程生效，未能持久化保存到磁盘，重启后需重新配置。',
+      warnGitNotPersisted: '注意：Git 仓库令牌仅在当前进程生效，未能持久化保存到磁盘，重启后需重新配置。',
+      acknowledgeContinue: '已知晓，继续',
     }
 
     const en = {
@@ -108,6 +111,9 @@ window.__ModuleLoader__.load({
       clipDenied: 'Clipboard permission was declined; press ⌘V / Ctrl+V in the token input below',
       needCustomUrl: 'Enter a custom gateway URL first',
       needToken: 'Enter a Qoder Personal Access Token (pt-…)',
+      warnPatNotPersisted: 'Warning: Qoder token or gateway is active for this process only and could not be saved across restarts.',
+      warnGitNotPersisted: 'Warning: Git repository token is active for this process only and could not be saved across restarts.',
+      acknowledgeContinue: 'Continue Anyway',
     }
 
     const CSS_TEXT = [
@@ -144,6 +150,7 @@ window.__ModuleLoader__.load({
       '.qca-details summary{cursor:pointer;font-size:12px;opacity:.88;user-select:none}',
       '.qca-details[open] summary{margin-bottom:8px}',
       '.qca-error{padding:8px 10px;border-radius:8px;background:rgba(239,68,68,.14);border:1px solid rgba(239,68,68,.32);color:#ef4444;font-size:12px;word-break:break-word}',
+      '.qca-warn{padding:8px 10px;border-radius:8px;background:rgba(245,158,11,.15);border:1px solid rgba(245,158,11,.36);color:#d97706;font-size:12px;word-break:break-word}',
       '.qca-foot{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:12px 18px 15px;border-top:1px solid rgba(128,128,128,.16)}',
       '.qca-foot-right{display:flex;align-items:center;gap:8px;margin-left:auto}',
     ].join('\n')
@@ -256,7 +263,7 @@ window.__ModuleLoader__.load({
       return data
     }
 
-    function PatSetupModal({ Portal, authInfo, pendingEnable, t, onSaved, onCleared, onClose }) {
+    function PatSetupModal({ Portal, authInfo, pendingEnable, t, onAuthUpdated, onSaved, onCleared, onClose }) {
       const dialogRef = React.useRef(null)
       const tokenInputRef = React.useRef(null)
       const initialGateway = (authInfo && authInfo.baseURL) || INTL_GATEWAY
@@ -274,6 +281,8 @@ window.__ModuleLoader__.load({
       const [reveal, setReveal] = React.useState(false)
       const [busy, setBusy] = React.useState(false)
       const [modalError, setModalError] = React.useState(null)
+      const [pendingAckResult, setPendingAckResult] = React.useState(null)
+      const [persistWarning, setPersistWarning] = React.useState(null)
       const inFlightRef = React.useRef(false)
       const mountedRef = React.useRef(true)
       const abortRef = React.useRef(null)
@@ -319,14 +328,26 @@ window.__ModuleLoader__.load({
         setToken(cleanPat)
         setBusy(true)
         setModalError(null)
+        setPersistWarning(null)
+        setPendingAckResult(null)
+        const submittedGitToken = gitToken.trim()
         try {
           const saved = await postAuthPayload({
             token: cleanPat,
-            gitToken: gitToken.trim() || undefined,
+            gitToken: submittedGitToken || undefined,
             baseURL: targetGateway || undefined,
             autoDetectRegion: preset !== 'custom',
           }, controller.signal)
           if (!mountedRef.current || controller.signal.aborted) return
+          if (typeof onAuthUpdated === 'function') onAuthUpdated(saved)
+          const warnings = []
+          if (saved.persisted === false) warnings.push(t('warnPatNotPersisted'))
+          if (submittedGitToken && saved.gitTokenPersisted === false) warnings.push(t('warnGitNotPersisted'))
+          if (warnings.length > 0) {
+            setPersistWarning(warnings.join(' '))
+            setPendingAckResult(saved)
+            return
+          }
           await onSaved(saved)
         } catch (err) {
           if (mountedRef.current && !controller.signal.aborted) {
@@ -453,7 +474,11 @@ window.__ModuleLoader__.load({
       h('form', {
         onSubmit: (e) => {
           e.preventDefault()
-          void connectWithToken(token)
+          if (pendingAckResult !== null) {
+            void onSaved(pendingAckResult)
+            return
+          }
+          void connectWithToken(token, false)
         },
       },
       h('div', { className: 'qca-body' },
@@ -521,6 +546,8 @@ window.__ModuleLoader__.load({
               onPaste: handleInputPaste,
               onChange: (e) => {
                 setModalError(null)
+                setPersistWarning(null)
+                setPendingAckResult(null)
                 setToken(e.target.value)
               },
             }),
@@ -548,8 +575,15 @@ window.__ModuleLoader__.load({
             spellCheck: false,
             value: gitToken,
             disabled: busy,
-            onChange: (e) => setGitToken(e.target.value),
+            onChange: (e) => {
+              setPersistWarning(null)
+              setPendingAckResult(null)
+              setGitToken(e.target.value)
+            },
           }))),
+        persistWarning !== null
+          ? h('div', { className: 'qca-warn', role: 'alert', 'data-testid': 'qoder-process-only-warning' }, persistWarning)
+          : null,
         modalError !== null ? h('div', { className: 'qca-error', role: 'alert' }, modalError) : null),
       h('div', { className: 'qca-foot' },
         authInfo && authInfo.configured
@@ -572,7 +606,11 @@ window.__ModuleLoader__.load({
             className: 'qca-btn qca-btn-primary',
             'data-testid': 'qoder-save-pat-btn',
             disabled: busy,
-          }, busy ? t('verifying') : (pendingEnable ? t('saveAndEnable') : t('saveOnly')))))))
+          }, busy
+            ? t('verifying')
+            : pendingAckResult !== null
+              ? t('acknowledgeContinue')
+              : (pendingEnable ? t('saveAndEnable') : t('saveOnly')))))))
 
       return Portal ? h(Portal, null, dialogNode) : dialogNode
     }
@@ -673,6 +711,9 @@ window.__ModuleLoader__.load({
             authInfo,
             pendingEnable,
             t,
+            onAuthUpdated: (latestStatus) => {
+              setAuthInfo(latestStatus)
+            },
             onSaved: async (savedStatus) => {
               setAuthInfo(savedStatus)
               const shouldEnable = pendingEnable && !locked

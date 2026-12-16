@@ -144,7 +144,17 @@ describe('qoder-cloud-agents adapter', () => {
     ])
     expect(texts(chunks, 'text')).toEqual(['Fixed it and pushed.'])
     expect(chunks.at(-2)).toEqual({ type: 'usage', usage: { inputTokens: 0, outputTokens: 0 } })
-    expect(chunks.at(-1)).toEqual({ type: 'finish', reason: { kind: 'stop' }, replayState: { response: { remoteSessionId: 'sess_1' } } })
+    expect(chunks.at(-1)).toEqual({
+      type: 'finish',
+      reason: { kind: 'stop' },
+      replayState: {
+        response: {
+          remoteSessionId: 'sess_1',
+          baseURL: mock.baseURL,
+          authFingerprint: expect.stringMatching(/^[0-9a-f]{16}$/),
+        },
+      },
+    })
     // Block indexes are unique and each block is closed before the next opens.
     const starts = chunks.filter(c => c.type === 'block-start').map(c => (c as { index: number }).index)
     expect(new Set(starts).size).toBe(starts.length)
@@ -223,7 +233,17 @@ describe('qoder-cloud-agents adapter', () => {
     })
     const chunks = await collect(adapter.stream(options([system, user('u1', 'ping')])))
     expect(texts(chunks, 'text')).toEqual(['Reconciled from REST.'])
-    expect(chunks.at(-1)).toEqual({ type: 'finish', reason: { kind: 'stop' }, replayState: { response: { remoteSessionId: 'sess_1' } } })
+    expect(chunks.at(-1)).toEqual({
+      type: 'finish',
+      reason: { kind: 'stop' },
+      replayState: {
+        response: {
+          remoteSessionId: 'sess_1',
+          baseURL: mock.baseURL,
+          authFingerprint: expect.stringMatching(/^[0-9a-f]{16}$/),
+        },
+      },
+    })
   })
 
   it('retains the repository preamble when retrying after a failed first sendEvents', async () => {
@@ -543,5 +563,26 @@ describe('dsh 0.3 host integration (agents.get & agent-preset/selected)', () => 
     expect(texts(chunks, 'text')).toEqual(['Authenticated in-turn and completed!'])
     expect(askedQuestionIds).toEqual(['qoder-cloud-agents-pat'])
     expect((ctx.get('credentials') as unknown as StubCredentials).store.get('QODER_PAT_CLOUDMODE_EMPTY')).toBe('pt-cloud_mode_pat_987654')
+
+    // Rotating to a different PAT / account invalidates the previous account's replayed session instead of sending its remoteSessionId under the new token.
+    const finishChunk = chunks.at(-1) as Extract<StreamChunk, { type: 'finish' }>
+    const savedReplay = (finishChunk.replayState as { response: { remoteSessionId: string; baseURL: string; authFingerprint: string } }).response
+    await (ctx.get('credentials') as unknown as StubCredentials).set('QODER_PAT_CLOUDMODE_EMPTY', 'pt-different_account_pat_111111')
+    const replayedAssistant: RequestMessage = {
+      id: 'a1',
+      role: 'assistant',
+      content: [{ type: 'text', text: 'Authenticated in-turn and completed!' }],
+      source: {
+        kind: 'model',
+        provider: 'qoder-cloud-agents',
+        model: 'agent',
+        replayState: { response: savedReplay },
+      },
+    } as unknown as RequestMessage
+    await expect(
+      collect(adapter.stream(options([system, user('u1', 'say hi'), replayedAssistant, user('u2', 'follow up')], {
+        sessionId: liveAgent.id as GenerateOptions['sessionId'],
+      }))),
+    ).rejects.toThrow('credentials or gateway changed since this conversation started')
   })
 })

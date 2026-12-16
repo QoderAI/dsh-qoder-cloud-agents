@@ -331,7 +331,16 @@ class StubSettings extends Service {
   readonly writes: { ns: string; ops: unknown[] }[] = []
   constructor(ctx: Context) { super(ctx, 'settings') }
   describe() { return [{ ns: 'qoder-cloud-agents', revision: 0 }] }
-  async mutate(ns: string, ops: unknown[]) { this.writes.push({ ns, ops }) }
+  async mutate(ns: string, ops: { op: string; path: string[]; value?: unknown }[]) {
+    for (const op of ops) {
+      const topKey = op.path[0]
+      const fieldSchema = topKey === undefined ? undefined : (plugin.Config as any).dict?.[topKey]
+      if (!fieldSchema?.meta?.volatile) {
+        throw new Error(`Config field "${op.path.join('.')}" is not volatile`)
+      }
+    }
+    this.writes.push({ ns, ops })
+  }
 }
 
 function stubQuestions(answer: (questions: any[]) => any) {
@@ -881,5 +890,135 @@ describe('interactive PAT setup, auth API, and region auto-detection', () => {
     })
     expect(logoutCmd.kind).toBe('success')
     expect((ctx.get('credentials') as unknown as StubCredentials).store.has('QODER_PAT_PROMPT_TEST')).toBe(false)
+  })
+
+  it('resolves persisted credentials live on each run, persists INTL <-> CN switches back and forth, clears fallback aliases, and propagates unset errors', async () => {
+    const intlMock = await startMockQoder({
+      token: 'pt-intl_token_111111',
+      environments: [{ id: 'env_intl_1', name: 'Global Env', config: { type: 'cloud' } }],
+      agents: [{ id: 'agent_intl_1', name: 'dsh-qoder-cloud-delegate' }],
+      stream: idleStream,
+    })
+    const cnMock = await startMockQoder({
+      token: 'pt-cn_token_222222',
+      environments: [{ id: 'env_cn_1', name: 'China Env', config: { type: 'cloud' } }],
+      agents: [{ id: 'agent_cn_1', name: 'dsh-qoder-cloud-delegate' }],
+      stream: idleStream,
+    })
+    cleanups.push(intlMock.close, cnMock.close)
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input: any, init?: any) => {
+      const rawUrl = typeof input === 'string' ? input : input.url
+      if (rawUrl.startsWith(plugin.INTL_BASE_URL)) {
+        return realFetch(rawUrl.replace(plugin.INTL_BASE_URL, intlMock.baseURL), init)
+      }
+      if (rawUrl.startsWith(plugin.CN_BASE_URL)) {
+        return realFetch(rawUrl.replace(plugin.CN_BASE_URL, cnMock.baseURL), init)
+      }
+      return realFetch(input, init)
+    })
+
+    const { ctx, provider } = await mountWith(
+      [StubCredentials, StubSettings, StubConnection, StubCommands],
+      { tokenEnv: 'QODER_PAT' },
+    )
+    const conn = ctx.get('connection' as never) as unknown as StubConnection
+    const creds = ctx.get('credentials') as unknown as StubCredentials
+    const settings = ctx.get('settings') as unknown as StubSettings
+    const route = conn.routes.get(plugin.AUTH_API_PATH)!
+
+    // 1. Switch INTL -> CN -> INTL: both gateway transitions persist `baseURL` to volatile settings.
+    const toCn = await (await route.fetch(new Request(`http://localhost${plugin.AUTH_API_PATH}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ token: 'pt-cn_token_222222' }),
+    }))).json()
+    expect(toCn).toMatchObject({ ok: true, region: 'cn', persisted: true })
+
+    const backToIntl = await (await route.fetch(new Request(`http://localhost${plugin.AUTH_API_PATH}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ token: 'pt-intl_token_111111' }),
+    }))).json()
+    expect(backToIntl).toMatchObject({ ok: true, region: 'intl', persisted: true })
+    expect(settings.writes.map(w => w.ops)).toEqual([
+      [{ op: 'set', path: ['baseURL'], value: plugin.CN_BASE_URL }],
+      [{ op: 'set', path: ['baseURL'], value: plugin.INTL_BASE_URL }],
+    ])
+
+    // 2. Host-side credential removal / alias storage applies immediately without being shadowed by a runtime override.
+    await creds.unset('QODER_PAT')
+    const afterHostDelete = await (await route.fetch(new Request(`http://localhost${plugin.AUTH_API_PATH}`, { method: 'GET' }))).json()
+    expect(afterHostDelete.configured).toBe(false)
+
+    // Store under fallback alias QODER_PERSONAL_ACCESS_TOKEN and confirm logout removes fallback aliases too.
+    await creds.set('QODER_PERSONAL_ACCESS_TOKEN', 'pt-intl_token_111111')
+    expect((await (await route.fetch(new Request(`http://localhost${plugin.AUTH_API_PATH}`, { method: 'GET' }))).json()).configured).toBe(true)
+    await (await start(provider, plain, 'run via alias')).result
+
+    // Propagate credential deletion failures instead of masking them.
+    const origUnset = creds.unset.bind(creds)
+    creds.unset = async () => { throw new Error('disk EACCES writing .credentials.yaml') }
+    const failedClear = await route.fetch(new Request(`http://localhost${plugin.AUTH_API_PATH}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action: 'clear' }),
+    }))
+    expect(failedClear.status).toBe(502)
+    expect((await failedClear.json()).error).toContain('disk EACCES')
+
+    creds.unset = origUnset
+    const okClear = await route.fetch(new Request(`http://localhost${plugin.AUTH_API_PATH}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action: 'clear' }),
+    }))
+    expect(okClear.status).toBe(200)
+    expect(creds.store.has('QODER_PERSONAL_ACCESS_TOKEN')).toBe(false)
+  })
+
+  it('reports persisted=false without Settings/Credentials and retains process-only replacement bindings after clearing stale ones', async () => {
+    const mockA = await startMockQoder({
+      token: 'pt-acct_a_token_1234',
+      environments: [{ id: 'env_a1', name: 'Env A', config: { type: 'cloud' } }],
+      agents: [{ id: 'agent_a1', name: 'dsh-qoder-cloud-delegate' }],
+      stream: idleStream,
+    })
+    const mockB = await startMockQoder({
+      token: 'pt-acct_b_token_5678',
+      environments: [{ id: 'env_b1', name: 'Env B', config: { type: 'cloud' } }],
+      agents: [{ id: 'agent_b1', name: 'dsh-qoder-cloud-delegate' }],
+      stream: idleStream,
+    })
+    cleanups.push(mockA.close, mockB.close)
+
+    // Mount WITHOUT StubSettings or StubCredentials, starting with stale env_a1/agent_a1 in explicit config.
+    const { ctx, provider } = await mountWith(
+      [StubConnection],
+      {
+        baseURL: mockA.baseURL,
+        token: 'pt-acct_a_token_1234',
+        environmentId: 'env_a1',
+        agentId: 'agent_a1',
+      },
+    )
+    await (await start(provider, plain, 'turn on account A')).result
+
+    // Rotate to account B on a different gateway with no writable Settings or Credentials store.
+    const route = (ctx.get('connection' as never) as unknown as StubConnection).routes.get(plugin.AUTH_API_PATH)!
+    const rotated = await (await route.fetch(new Request(`http://localhost${plugin.AUTH_API_PATH}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ token: 'pt-acct_b_token_5678', baseURL: mockB.baseURL, autoDetectRegion: false }),
+    }))).json()
+    expect(rotated).toMatchObject({ ok: true, configured: true, persisted: false })
+
+    // Run twice on account B: first run resolves & remembers env_b1/agent_b1; second run MUST keep env_b1/agent_b1 (not revert to env_a1!).
+    await (await start(provider, plain, 'first on account B')).result
+    await (await start(provider, plain, 'second on account B')).result
+    const createdBodies = mockB.requests.filter(r => r.method === 'POST' && r.path === '/sessions').map(r => r.body)
+    expect(createdBodies).toHaveLength(2)
+    expect(createdBodies[0]).toMatchObject({ environment_id: 'env_b1', agent: 'agent_b1' })
+    expect(createdBodies[1]).toMatchObject({ environment_id: 'env_b1', agent: 'agent_b1' })
   })
 })

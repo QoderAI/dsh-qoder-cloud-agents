@@ -67,14 +67,14 @@ const DEFAULT_SYSTEM = [
 export interface Config {
   /** Provider name on `ctx.subagents` (default `qoder-cloud-agents`). */
   providerName?: string
-  /** Gateway base URL (default `https://api.qoder.com/api/v1/cloud`). */
-  baseURL?: string
+  /** Gateway base URL (default `https://api.qoder.com/api/v1/cloud`). Live-editable. */
+  baseURL?: Volatile<string | undefined> | string
   /** Credential / environment variable holding the Qoder PAT (default `QODER_PAT`). */
   tokenEnv?: string
-  /** Literal PAT; prefer {@link tokenEnv} so no secret enters configuration files. */
-  token?: string
+  /** Literal PAT; prefer {@link tokenEnv} so no secret enters configuration files. Live-editable. */
+  token?: Volatile<string | undefined> | string
   /** Cloud agent (`agent_…`); unset: the plugin-managed agent, or ask in an interactive UI. Live-editable. */
-  agentId?: Volatile<string | undefined>
+  agentId?: Volatile<string | undefined> | string
   /** Name of the plugin-managed cloud agent. */
   agentName?: string
   /** Model of the plugin-managed cloud agent (default `ultimate`). */
@@ -82,7 +82,7 @@ export interface Config {
   /** System prompt of the plugin-managed cloud agent. */
   system?: string
   /** Cloud environment (`env_…`); unset: ask in an interactive UI, fail when ambiguous headless. Live-editable. */
-  environmentId?: Volatile<string | undefined>
+  environmentId?: Volatile<string | undefined> | string
   /** `auto` mounts the cwd's git `origin` in the sandbox; `none` sends the task only. */
   repository?: 'auto' | 'none'
   /**
@@ -108,9 +108,9 @@ export interface Config {
 
 export const Config: z<Config> = z.object({
   providerName: z.string().min(1).default(DEFAULT_PROVIDER_NAME),
-  baseURL: z.string().min(1),
+  baseURL: z.string().min(1).volatile(),
   tokenEnv: z.string().role('credential-ref').default('QODER_PAT'),
-  token: z.string().role('secret'),
+  token: z.string().role('secret').volatile(),
   agentId: z.string().min(1).volatile(),
   agentName: z.string().min(1).default(DEFAULT_AGENT_NAME),
   model: z.string().min(1).default('ultimate'),
@@ -243,27 +243,61 @@ export function apply(ctx: Context, config: Config): void {
   if (resolved.timeoutMs > MAX_TIMER_DELAY_MS) {
     throw new Error(`qoder-cloud-agents: timeoutMs must be no greater than ${MAX_TIMER_DELAY_MS}`)
   }
-  if (resolved.baseURL !== undefined) {
+  const initialBaseURL = live(resolved.baseURL)
+  if (initialBaseURL !== undefined) {
     try {
-      new URL(resolved.baseURL)
+      new URL(initialBaseURL)
     } catch {
-      throw new Error(`qoder-cloud-agents: baseURL is not a valid URL: ${resolved.baseURL}`)
+      throw new Error(`qoder-cloud-agents: baseURL is not a valid URL: ${initialBaseURL}`)
     }
   }
 
   const loaderEntryId = (ctx.fiber as { entry?: { options?: { id?: string } } }).entry?.options?.id
   const entryId = loaderEntryId ?? DEFAULT_ENTRY_ID
-  let runtimeClearedEnv = false
-  let runtimeClearedAgent = false
-  const configured = (): Selection => ({
-    environmentId: runtimeClearedEnv ? undefined : live(resolved.environmentId),
-    agentId: runtimeClearedAgent ? undefined : live(resolved.agentId),
-  })
+
+  // Track process-local selection overrides (when Settings is absent or fails)
+  // while automatically honoring any later external live Settings edits.
+  let seenLiveEnv = live(resolved.environmentId)
+  let seenLiveAgent = live(resolved.agentId)
+  let hasEnvOverride = false
+  let envOverride: string | undefined
+  let hasAgentOverride = false
+  let agentOverride: string | undefined
+
+  const syncExternalSelection = (): void => {
+    const curEnv = live(resolved.environmentId)
+    if (curEnv !== seenLiveEnv) {
+      seenLiveEnv = curEnv
+      hasEnvOverride = false
+      envOverride = undefined
+    }
+    const curAgent = live(resolved.agentId)
+    if (curAgent !== seenLiveAgent) {
+      seenLiveAgent = curAgent
+      hasAgentOverride = false
+      agentOverride = undefined
+    }
+  }
+
+  const configured = (): Selection => {
+    syncExternalSelection()
+    return {
+      environmentId: hasEnvOverride ? envOverride : seenLiveEnv,
+      agentId: hasAgentOverride ? agentOverride : seenLiveAgent,
+    }
+  }
 
   /** Save into this entry's profile layer through Settings (live: volatile fields). */
   const persist = async (selection: Selection): Promise<boolean> => {
-    if ('environmentId' in selection) runtimeClearedEnv = selection.environmentId === undefined
-    if ('agentId' in selection) runtimeClearedAgent = selection.agentId === undefined
+    syncExternalSelection()
+    if ('environmentId' in selection) {
+      hasEnvOverride = true
+      envOverride = selection.environmentId
+    }
+    if ('agentId' in selection) {
+      hasAgentOverride = true
+      agentOverride = selection.agentId
+    }
     const settings = ctx.get('settings')
     if (settings === undefined) return false
     const ops = Object.entries(selection).map(([key, value]) => value === undefined
@@ -273,6 +307,8 @@ export function apply(ctx: Context, config: Config): void {
     try {
       if (!settings.describe().some(form => form.ns === entryId)) return false
       await settings.mutate(entryId, ops)
+      seenLiveEnv = live(resolved.environmentId)
+      seenLiveAgent = live(resolved.agentId)
       return true
     } catch (error: unknown) {
       ctx.logger.warn('qoder-cloud-agents: could not save the selection to the profile: %o', error)
@@ -292,9 +328,9 @@ export function apply(ctx: Context, config: Config): void {
   const auth = createAuthController({
     ctx,
     entryId,
-    explicitBaseURL: resolved.baseURL,
+    configuredBaseURL: () => live(resolved.baseURL),
     tokenEnv: resolved.tokenEnv,
-    inlineToken: resolved.token,
+    configuredInlineToken: () => live(resolved.token),
     gitTokenEnv: resolved.gitTokenEnv,
     headers: resolved.headers,
     configured,
@@ -368,7 +404,7 @@ export function apply(ctx: Context, config: Config): void {
     }
   })
   ctx.inject(['llm'], (scope) => {
-    scope.llm.registerAdapter([CLOUD_PROVIDER], new QoderCloudAdapter({
+    const adapter = new QoderCloudAdapter({
       client: (asker, signal) => auth.ensureClient(asker, signal ?? new AbortController().signal),
       resolver,
       turnContext,
@@ -379,7 +415,10 @@ export function apply(ctx: Context, config: Config): void {
       branchPrefix: resolved.branchPrefix,
       toolConfirmation: resolved.toolConfirmation,
       environmentVariables: resolved.environmentVariables,
-    }))
+    })
+    const offAuthChange = auth.onAuthChange(() => adapter.clearSessionCache())
+    scope.effect(() => offAuthChange)
+    scope.llm.registerAdapter([CLOUD_PROVIDER], adapter)
   })
 
   ctx.inject(['connection'], (scope) => {

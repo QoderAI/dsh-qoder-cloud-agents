@@ -64,9 +64,9 @@ export interface ClearAuthResult extends AuthStatusView {
 export interface AuthControllerDeps {
   readonly ctx: Context
   readonly entryId: string
-  readonly explicitBaseURL: string | undefined
+  readonly configuredBaseURL: () => string | undefined
   readonly tokenEnv: string
-  readonly inlineToken: string | undefined
+  readonly configuredInlineToken: () => string | undefined
   readonly gitTokenEnv: string
   readonly headers: Record<string, string>
   readonly configured: () => Selection
@@ -83,6 +83,7 @@ export interface AuthController {
   readonly status: () => Promise<AuthStatusView>
   readonly configureAuth: (params: ConfigureAuthParams, signal?: AbortSignal) => Promise<ConfigureAuthResult>
   readonly clearAuth: (options?: { clearGitToken?: boolean }) => Promise<ClearAuthResult>
+  readonly onAuthChange: (listener: () => void) => () => void
   readonly handleHttpRequest: (req: Request) => Promise<Response>
 }
 
@@ -166,19 +167,26 @@ export function extractGitToken(raw: string): string {
   return trimmed.replace(/^['"]+|['"]+$/g, '').trim()
 }
 
+async function resolveStoredCredential(ctx: Context, name: string): Promise<string | undefined> {
+  const credentials = ctx.get('credentials')
+  if (credentials === undefined) return undefined
+  const hit = (await credentials.resolve(credentialRef(name)))?.value
+  return hit !== undefined && hit.length > 0 ? hit : undefined
+}
+
+function resolveAmbientSecret(ctx: Context, name: string): string | undefined {
+  const hit = launchEnvironmentOf(ctx).get(credentialRef(name))?.value
+  return hit !== undefined && hit.length > 0 ? hit : undefined
+}
+
 /**
  * Resolve a secret by credential name: the credential seam when mounted, else
  * the launch environment. Resolved per run so rotation applies immediately.
  */
 export async function resolveSecret(ctx: Context, name: string): Promise<string | undefined> {
-  const ref = credentialRef(name)
-  const credentials = ctx.get('credentials')
-  if (credentials !== undefined) {
-    const hit = (await credentials.resolve(ref))?.value
-    if (hit !== undefined && hit.length > 0) return hit
-  }
-  const ambient = launchEnvironmentOf(ctx).get(ref)?.value
-  return ambient !== undefined && ambient.length > 0 ? ambient : undefined
+  const stored = await resolveStoredCredential(ctx, name)
+  if (stored !== undefined) return stored
+  return resolveAmbientSecret(ctx, name)
 }
 
 function isAuthFailure(error: unknown): boolean {
@@ -205,6 +213,13 @@ function jsonResponse(body: unknown, status = 200): Response {
 
 export function createAuthController(deps: AuthControllerDeps): AuthController {
   const { ctx, entryId } = deps
+  const authChangeListeners = new Set<() => void>()
+  const notifyAuthChanged = (): void => {
+    for (const listener of authChangeListeners) {
+      try { listener() } catch { /* contain listener errors */ }
+    }
+  }
+
   const resolveAmbientBaseURL = (): string | undefined => {
     const ambientBase = launchEnvironmentOf(ctx).get(credentialRef('QODER_BASE_URL'))?.value?.trim()
     if (ambientBase === undefined || ambientBase.length === 0) return undefined
@@ -214,228 +229,311 @@ export function createAuthController(deps: AuthControllerDeps): AuthController {
       return undefined
     }
   }
-  const ambientBaseURL = resolveAmbientBaseURL()
-  const explicitBaseURL = deps.explicitBaseURL?.trim().replace(/\/+$/, '')
-  const effectiveStartupBase = explicitBaseURL ?? ambientBaseURL ?? DEFAULT_BASE_URL
-  let runtimeBaseURL = effectiveStartupBase
 
-  // `undefined` = read from inline config / credentials / env; `''` = explicitly cleared in-process.
-  let runtimeTokenOverride: string | undefined
-  let runtimeGitTokenOverride: string | undefined
+  const readConfiguredBase = (): string | undefined => {
+    const raw = deps.configuredBaseURL()?.trim().replace(/\/+$/, '')
+    return raw !== undefined && raw.length > 0 ? raw : undefined
+  }
+
+  const readInlineToken = (): string | undefined => {
+    const raw = deps.configuredInlineToken()
+    return raw !== undefined && raw.length > 0 ? raw : undefined
+  }
+
+  let seenLiveBase = readConfiguredBase()
+  let hasBaseOverride = false
+  let baseOverride: string | undefined
+  let persistedBaseURL = seenLiveBase ?? resolveAmbientBaseURL() ?? DEFAULT_BASE_URL
+
+  const syncExternalBase = (): void => {
+    const curLive = readConfiguredBase()
+    if (curLive !== seenLiveBase) {
+      seenLiveBase = curLive
+      hasBaseOverride = false
+      baseOverride = undefined
+      persistedBaseURL = curLive ?? resolveAmbientBaseURL() ?? DEFAULT_BASE_URL
+    }
+  }
+
+  const currentBaseURL = (): string => {
+    syncExternalBase()
+    if (hasBaseOverride && baseOverride !== undefined) return baseOverride
+    return seenLiveBase ?? resolveAmbientBaseURL() ?? DEFAULT_BASE_URL
+  }
+
+  let seenInlineToken = readInlineToken()
+  let ignoreSeenInlineToken = false
+  // Process-only fallbacks retained ONLY when credentials/settings persistence was unavailable or failed.
+  let processOnlyToken: string | undefined
+  let processOnlyGitToken: string | undefined
+
+  const syncExternalInlineToken = (): string | undefined => {
+    const curInline = readInlineToken()
+    if (curInline !== seenInlineToken) {
+      seenInlineToken = curInline
+      ignoreSeenInlineToken = false
+      processOnlyToken = undefined
+    }
+    return ignoreSeenInlineToken ? undefined : seenInlineToken
+  }
+
+  let mutationQueue: Promise<unknown> = Promise.resolve()
+  const enqueueMutation = <T>(task: () => Promise<T>): Promise<T> => {
+    const run = mutationQueue.then(task, task)
+    mutationQueue = run.catch(() => {})
+    return run
+  }
+
   let promptQueue: Promise<unknown> = Promise.resolve()
 
+  const tokenCandidateNames = (): readonly string[] =>
+    deps.tokenEnv === 'QODER_PAT' ? [deps.tokenEnv, ...FALLBACK_TOKEN_ENVS] : [deps.tokenEnv]
+
   const resolveToken = async (): Promise<string | undefined> => {
-    if (runtimeTokenOverride !== undefined) {
-      return runtimeTokenOverride.length > 0 ? runtimeTokenOverride : undefined
+    const activeInline = syncExternalInlineToken()
+    if (processOnlyToken !== undefined) return processOnlyToken
+    if (activeInline !== undefined) return activeInline
+    const names = tokenCandidateNames()
+    for (const name of names) {
+      const stored = await resolveStoredCredential(ctx, name)
+      if (stored !== undefined) return stored
     }
-    if (deps.inlineToken !== undefined && deps.inlineToken.length > 0) return deps.inlineToken
-    const primary = await resolveSecret(ctx, deps.tokenEnv)
-    if (primary !== undefined) return primary
-    if (deps.tokenEnv === 'QODER_PAT') {
-      for (const alias of FALLBACK_TOKEN_ENVS) {
-        const hit = await resolveSecret(ctx, alias)
-        if (hit !== undefined) return hit
-      }
+    for (const name of names) {
+      const ambient = resolveAmbientSecret(ctx, name)
+      if (ambient !== undefined) return ambient
     }
     return undefined
   }
 
   const resolveGitToken = async (): Promise<string | undefined> => {
-    if (runtimeGitTokenOverride !== undefined) {
-      return runtimeGitTokenOverride.length > 0 ? runtimeGitTokenOverride : undefined
-    }
+    if (processOnlyGitToken !== undefined) return processOnlyGitToken
     return resolveSecret(ctx, deps.gitTokenEnv)
   }
 
-  const missingPatMessage = (): string =>
-    `no Qoder PAT — click the 🔑 button next to Cloud mode (云端模式), run \`/qoder-cloud-agents login\` (${patConsoleUrl(runtimeBaseURL)}), or set ${deps.tokenEnv}`
+  const missingPatMessage = (): string => {
+    const base = currentBaseURL()
+    return `no Qoder PAT — click the 🔑 button next to Cloud mode (云端模式), run \`/qoder-cloud-agents login\` (${patConsoleUrl(base)}), or set ${deps.tokenEnv}`
+  }
 
   const client = async (): Promise<QoderCloudClient | string> => {
     const token = await resolveToken()
     if (token === undefined) return missingPatMessage()
-    return new QoderCloudClient({ baseURL: runtimeBaseURL, token, headers: deps.headers })
+    return new QoderCloudClient({ baseURL: currentBaseURL(), token, headers: deps.headers })
   }
 
   const status = async (): Promise<AuthStatusView> => {
+    const base = currentBaseURL()
     const [token, gitToken] = await Promise.all([resolveToken(), resolveGitToken()])
     return {
       ok: true,
       configured: token !== undefined,
       gitTokenConfigured: gitToken !== undefined,
-      baseURL: runtimeBaseURL,
-      region: regionOfBaseUrl(runtimeBaseURL),
+      baseURL: base,
+      region: regionOfBaseUrl(base),
       tokenEnv: deps.tokenEnv,
       gitTokenEnv: deps.gitTokenEnv,
-      patConsoleURL: patConsoleUrl(runtimeBaseURL),
+      patConsoleURL: patConsoleUrl(base),
       patUrls: { intl: INTL_PAT_URL, cn: CN_PAT_URL },
     }
   }
 
-  const configureAuth = async (params: ConfigureAuthParams, signal?: AbortSignal): Promise<ConfigureAuthResult> => {
-    const cleanToken = extractPatToken(params.token)
-    if (cleanToken.length === 0) {
-      throw new Error('Please enter a Qoder Personal Access Token (pt-…)')
-    }
-    const requestedURL = validateGatewayBaseUrl(params.baseURL?.trim() || runtimeBaseURL)
-    const candidates = [requestedURL]
-    if (params.autoDetectRegion !== false) {
-      if (requestedURL === INTL_BASE_URL) candidates.push(CN_BASE_URL)
-      else if (requestedURL === CN_BASE_URL) candidates.push(INTL_BASE_URL)
-    }
-
-    let verifiedURL: string | undefined
-    let verifiedProbe: QoderCloudClient | undefined
-    let verifiedEnvIds = new Set<string>()
-    const errorsByCandidate = new Map<string, unknown>()
-    for (const url of candidates) {
-      const candidateSignal = signal !== undefined
-        ? AbortSignal.any([signal, AbortSignal.timeout(10_000)])
-        : AbortSignal.timeout(10_000)
-      try {
-        const probe = new QoderCloudClient({
-          baseURL: url,
-          token: cleanToken,
-          headers: deps.headers,
-          maxRetries: 0,
-        })
-        const envsRes = await probe.listEnvironments(candidateSignal)
-        verifiedURL = url
-        verifiedProbe = probe
-        verifiedEnvIds = new Set(envsRes.data.filter(e => !e.archived_at).map(e => e.id))
-        break
-      } catch (err: unknown) {
-        errorsByCandidate.set(url, err)
-        if (signal?.aborted) throw err
+  const configureAuth = (params: ConfigureAuthParams, signal?: AbortSignal): Promise<ConfigureAuthResult> =>
+    enqueueMutation(async () => {
+      signal?.throwIfAborted()
+      const cleanToken = extractPatToken(params.token)
+      if (cleanToken.length === 0) {
+        throw new Error('Please enter a Qoder Personal Access Token (pt-…)')
       }
-    }
-
-    if (verifiedURL === undefined || verifiedProbe === undefined) {
-      const primaryErr = errorsByCandidate.get(requestedURL)
-      if (isAuthFailure(primaryErr)) {
-        throw new Error('Token verification failed: the PAT was rejected (invalid or expired). Generate a valid pt-… token in Qoder Integrations.')
+      const baseAtStart = currentBaseURL()
+      const requestedURL = validateGatewayBaseUrl(params.baseURL?.trim() || baseAtStart)
+      const candidates = [requestedURL]
+      if (params.autoDetectRegion !== false) {
+        if (requestedURL === INTL_BASE_URL) candidates.push(CN_BASE_URL)
+        else if (requestedURL === CN_BASE_URL) candidates.push(INTL_BASE_URL)
       }
-      const primaryMsg = primaryErr instanceof Error ? primaryErr.message : String(primaryErr ?? 'unknown error')
-      throw new Error(`Could not connect to Qoder Cloud: ${primaryMsg}`)
-    }
 
-    runtimeTokenOverride = cleanToken
-    runtimeBaseURL = verifiedURL
-
-    // Optional git token setup in the same flow.
-    let gitTokenPersisted = false
-    const cleanGitToken = params.gitToken === undefined ? '' : extractGitToken(params.gitToken)
-    if (cleanGitToken.length > 0) {
-      runtimeGitTokenOverride = cleanGitToken
-    }
-
-    // Revalidate saved environmentId / agentId against the newly authenticated account.
-    const currentSel = deps.configured()
-    const staleReset: Selection = {}
-    if (currentSel.environmentId !== undefined && !verifiedEnvIds.has(currentSel.environmentId)) {
-      staleReset.environmentId = undefined
-    }
-    if (currentSel.agentId !== undefined) {
-      const checkSignal = signal !== undefined
-        ? AbortSignal.any([signal, AbortSignal.timeout(8_000)])
-        : AbortSignal.timeout(8_000)
-      const agentsRes = await verifiedProbe.listAgents(checkSignal).catch(() => undefined)
-      if (agentsRes !== undefined && !agentsRes.data.some(a => !a.archived_at && a.id === currentSel.agentId)) {
-        staleReset.agentId = undefined
+      let verifiedURL: string | undefined
+      let verifiedProbe: QoderCloudClient | undefined
+      let verifiedEnvIds = new Set<string>()
+      const errorsByCandidate = new Map<string, unknown>()
+      for (const url of candidates) {
+        const candidateSignal = signal !== undefined
+          ? AbortSignal.any([signal, AbortSignal.timeout(10_000)])
+          : AbortSignal.timeout(10_000)
+        try {
+          const probe = new QoderCloudClient({
+            baseURL: url,
+            token: cleanToken,
+            headers: deps.headers,
+            maxRetries: 0,
+          })
+          const envsRes = await probe.listEnvironments(candidateSignal)
+          verifiedURL = url
+          verifiedProbe = probe
+          verifiedEnvIds = new Set(envsRes.data.filter(e => !e.archived_at).map(e => e.id))
+          break
+        } catch (err: unknown) {
+          errorsByCandidate.set(url, err)
+          if (signal?.aborted) throw err
+        }
       }
-    }
-    if ('environmentId' in staleReset || 'agentId' in staleReset) {
-      deps.resolver.remember(staleReset)
-      await deps.persistSelection(staleReset)
-    }
 
-    let credSaved = false
-    const credentials = ctx.get('credentials')
-    if (credentials !== undefined && typeof credentials.set === 'function') {
-      try {
-        await credentials.set(credentialRef(deps.tokenEnv), cleanToken)
-        credSaved = true
-      } catch (error: unknown) {
-        ctx.logger.warn('qoder-cloud-agents: could not persist PAT to credentials store: %o', error)
+      signal?.throwIfAborted()
+
+      if (verifiedURL === undefined || verifiedProbe === undefined) {
+        const primaryErr = errorsByCandidate.get(requestedURL)
+        if (isAuthFailure(primaryErr)) {
+          throw new Error('Token verification failed: the PAT was rejected (invalid or expired). Generate a valid pt-… token in Qoder Integrations.')
+        }
+        const primaryMsg = primaryErr instanceof Error ? primaryErr.message : String(primaryErr ?? 'unknown error')
+        throw new Error(`Could not connect to Qoder Cloud: ${primaryMsg}`)
       }
+
+      // Drop any process-memoized environment / agent from a previous account first,
+      // then revalidate explicit profile configuration against the new account.
+      deps.resolver.forget()
+      const currentSel = deps.configured()
+      const staleReset: Selection = {}
+      if (currentSel.environmentId !== undefined && !verifiedEnvIds.has(currentSel.environmentId)) {
+        staleReset.environmentId = undefined
+      }
+      if (currentSel.agentId !== undefined) {
+        const checkSignal = signal !== undefined
+          ? AbortSignal.any([signal, AbortSignal.timeout(8_000)])
+          : AbortSignal.timeout(8_000)
+        const agentsRes = await verifiedProbe.listAgents(checkSignal).catch(() => undefined)
+        if (agentsRes !== undefined && !agentsRes.data.some(a => !a.archived_at && a.id === currentSel.agentId)) {
+          staleReset.agentId = undefined
+        }
+      }
+      if ('environmentId' in staleReset || 'agentId' in staleReset) {
+        await deps.persistSelection(staleReset)
+      }
+
+      let credSaved = false
+      let gitTokenPersisted = false
+      const cleanGitToken = params.gitToken === undefined ? '' : extractGitToken(params.gitToken)
+      const credentials = ctx.get('credentials')
+      if (credentials !== undefined && typeof credentials.set === 'function') {
+        try {
+          await credentials.set(credentialRef(deps.tokenEnv), cleanToken)
+          credSaved = true
+        } catch (error: unknown) {
+          ctx.logger.warn('qoder-cloud-agents: could not persist PAT to credentials store: %o', error)
+        }
+        if (cleanGitToken.length > 0) {
+          try {
+            await credentials.set(credentialRef(deps.gitTokenEnv), cleanGitToken)
+            gitTokenPersisted = true
+          } catch (error: unknown) {
+            ctx.logger.warn('qoder-cloud-agents: could not persist git token to credentials store: %o', error)
+          }
+        }
+      }
+
+      syncExternalBase()
+      const activeInline = syncExternalInlineToken()
+      const needsBasePersist = verifiedURL !== persistedBaseURL
+      const settings = ctx.get('settings')
+      const hasSettingsNs = settings !== undefined && settings.describe().some(form => form.ns === entryId)
+      let settingsMutated = false
+      if (settings !== undefined && hasSettingsNs) {
+        const ops: ({ op: 'set'; path: string[]; value: unknown } | { op: 'unset'; path: string[] })[] = []
+        if (needsBasePersist) {
+          ops.push({ op: 'set', path: ['baseURL'], value: verifiedURL })
+        }
+        if (activeInline !== undefined) {
+          ops.push(credSaved
+            ? { op: 'unset', path: ['token'] }
+            : { op: 'set', path: ['token'], value: cleanToken })
+        }
+        if (ops.length > 0) {
+          try {
+            await settings.mutate(entryId, ops)
+            settingsMutated = true
+            seenLiveBase = readConfiguredBase()
+            seenInlineToken = readInlineToken()
+            if (needsBasePersist) persistedBaseURL = verifiedURL
+          } catch (error: unknown) {
+            ctx.logger.warn('qoder-cloud-agents: could not persist auth settings to profile: %o', error)
+          }
+        }
+      }
+
+      hasBaseOverride = true
+      baseOverride = verifiedURL
+
+      if (credSaved) {
+        // Resolve from `ctx.credentials` on every subsequent run so host-side rotation/removal applies immediately.
+        processOnlyToken = undefined
+        ignoreSeenInlineToken = true
+      } else if (activeInline !== undefined && settingsMutated) {
+        processOnlyToken = undefined
+        ignoreSeenInlineToken = false
+      } else {
+        processOnlyToken = cleanToken
+        ignoreSeenInlineToken = true
+      }
+
       if (cleanGitToken.length > 0) {
-        try {
-          await credentials.set(credentialRef(deps.gitTokenEnv), cleanGitToken)
-          gitTokenPersisted = true
-        } catch (error: unknown) {
-          ctx.logger.warn('qoder-cloud-agents: could not persist git token to credentials store: %o', error)
+        processOnlyGitToken = gitTokenPersisted ? undefined : cleanGitToken
+      }
+
+      notifyAuthChanged()
+
+      const gatewayPersisted = !needsBasePersist || settingsMutated
+      const inlineTokenHandled = activeInline === undefined || settingsMutated
+      const tokenPersisted = (credSaved && inlineTokenHandled) || (!credSaved && activeInline !== undefined && settingsMutated)
+      const persisted = tokenPersisted && gatewayPersisted
+
+      const currentStatus = await status()
+      return {
+        ...currentStatus,
+        configured: true,
+        persisted,
+        gitTokenPersisted,
+        environmentCount: verifiedEnvIds.size,
+      }
+    })
+
+  const clearAuth = (options?: { clearGitToken?: boolean }): Promise<ClearAuthResult> =>
+    enqueueMutation(async () => {
+      let clearedCredentials = false
+      const credentials = ctx.get('credentials')
+      if (credentials !== undefined && typeof credentials.unset === 'function') {
+        for (const name of tokenCandidateNames()) {
+          await credentials.unset(credentialRef(name))
         }
-      }
-    }
-
-    const settings = ctx.get('settings')
-    const hasSettingsNs = settings !== undefined && settings.describe().some(form => form.ns === entryId)
-    let inlineTokenHandled = deps.inlineToken === undefined
-    if (settings !== undefined && hasSettingsNs) {
-      const ops: ({ op: 'set'; path: string[]; value: unknown } | { op: 'unset'; path: string[] })[] = []
-      if (verifiedURL !== effectiveStartupBase) {
-        ops.push({ op: 'set', path: ['baseURL'], value: verifiedURL })
-      }
-      if (deps.inlineToken !== undefined) {
-        ops.push(credSaved
-          ? { op: 'unset', path: ['token'] }
-          : { op: 'set', path: ['token'], value: cleanToken })
-      }
-      if (ops.length > 0) {
-        try {
-          await settings.mutate(entryId, ops)
-          inlineTokenHandled = true
-        } catch (error: unknown) {
-          ctx.logger.warn('qoder-cloud-agents: could not persist auth settings to profile: %o', error)
-        }
-      }
-    }
-
-    const persisted = (credSaved && inlineTokenHandled) || (!credSaved && deps.inlineToken !== undefined && inlineTokenHandled)
-    const currentStatus = await status()
-    return {
-      ...currentStatus,
-      configured: true,
-      persisted,
-      gitTokenPersisted,
-      environmentCount: verifiedEnvIds.size,
-    }
-  }
-
-  const clearAuth = async (options?: { clearGitToken?: boolean }): Promise<ClearAuthResult> => {
-    runtimeTokenOverride = ''
-    if (options?.clearGitToken) runtimeGitTokenOverride = ''
-    let clearedCredentials = false
-    const credentials = ctx.get('credentials')
-    if (credentials !== undefined && typeof credentials.unset === 'function') {
-      try {
-        await credentials.unset(credentialRef(deps.tokenEnv))
         if (options?.clearGitToken) {
           await credentials.unset(credentialRef(deps.gitTokenEnv))
         }
         clearedCredentials = true
-      } catch (error: unknown) {
-        ctx.logger.warn('qoder-cloud-agents: could not clear PAT from credentials store: %o', error)
       }
-    }
-    const settings = ctx.get('settings')
-    if (deps.inlineToken !== undefined && settings !== undefined && settings.describe().some(form => form.ns === entryId)) {
-      try {
+
+      const activeInline = syncExternalInlineToken()
+      const settings = ctx.get('settings')
+      if (activeInline !== undefined && settings !== undefined && settings.describe().some(form => form.ns === entryId)) {
         await settings.mutate(entryId, [{ op: 'unset', path: ['token'] }])
-      } catch (error: unknown) {
-        ctx.logger.warn('qoder-cloud-agents: could not unset inline token from settings: %o', error)
+        seenInlineToken = readInlineToken()
       }
-    }
-    return {
-      ...(await status()),
-      clearedCredentials,
-    }
-  }
+
+      processOnlyToken = undefined
+      if (options?.clearGitToken) processOnlyGitToken = undefined
+      ignoreSeenInlineToken = true
+      deps.resolver.forget()
+      notifyAuthChanged()
+
+      return {
+        ...(await status()),
+        clearedCredentials,
+      }
+    })
 
   const promptForPat = async (asker: Asker, signal: AbortSignal): Promise<QoderCloudClient | string> => {
     const existing = await client()
     if (typeof existing !== 'string') return existing
 
-    const consoleUrl = patConsoleUrl(runtimeBaseURL)
+    const consoleUrl = patConsoleUrl(currentBaseURL())
     const question: AskUserQuestionItem = {
       id: PAT_QUESTION_ID,
       header: 'Qoder PAT',
@@ -485,6 +583,11 @@ export function createAuthController(deps: AuthControllerDeps): AuthController {
     return next
   }
 
+  const onAuthChange = (listener: () => void): (() => void) => {
+    authChangeListeners.add(listener)
+    return () => { authChangeListeners.delete(listener) }
+  }
+
   const handleHttpRequest = async (req: Request): Promise<Response> => {
     if (req.method === 'GET') {
       return jsonResponse(await status())
@@ -528,7 +631,7 @@ export function createAuthController(deps: AuthControllerDeps): AuthController {
   }
 
   return {
-    baseURL: () => runtimeBaseURL,
+    baseURL: currentBaseURL,
     resolveToken,
     resolveGitToken,
     client,
@@ -536,6 +639,7 @@ export function createAuthController(deps: AuthControllerDeps): AuthController {
     status,
     configureAuth,
     clearAuth,
+    onAuthChange,
     handleHttpRequest,
   }
 }
