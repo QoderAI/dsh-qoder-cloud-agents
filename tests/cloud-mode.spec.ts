@@ -464,4 +464,84 @@ describe('dsh 0.3 host integration (agents.get & agent-preset/selected)', () => 
     await Promise.resolve()
     expect(selectedModel).toEqual({ provider: CLOUD_PROVIDER, model: CLOUD_MODEL })
   })
+
+  it('prompts for QODER_PAT via userQuestions on first Cloud Mode turn when unconfigured, saves it, and finishes the turn', async () => {
+    stubGitHub()
+    const mock = await startMockQoder({
+      token: 'pt-cloud_mode_pat_987654',
+      environments: [{ id: 'env_cm1', name: 'Cloud Default', config: { type: 'cloud' } }],
+      agents: [{ id: 'agent_cm1', name: 'dsh-qoder-cloud-delegate' }],
+      stream: async (s) => {
+        s.emit({ type: 'agent.message', content: [{ type: 'text', text: 'Authenticated in-turn and completed!' }] })
+        s.emit({ type: 'session.status_idle', stop_reason: { type: 'end_turn' } })
+      },
+    })
+    cleanups.push(mock.close)
+
+    const liveAgent = {
+      id: 'session-unauth',
+      session: { id: 'session-unauth', header: { id: 'session-unauth', cwd: repo } },
+    }
+    class Dsh03Agents extends Service {
+      constructor(ctx: Context) { super(ctx, 'agents') }
+      get(id: string) { return id === liveAgent.id ? liveAgent : undefined }
+    }
+    class StubLlm extends Service {
+      adapter: QoderCloudAdapter | undefined
+      constructor(ctx: Context) { super(ctx, 'llm') }
+      registerAdapter(_providers: string[], adapter: QoderCloudAdapter) {
+        this.adapter = adapter
+        return () => {}
+      }
+    }
+    class StubCredentials extends Service {
+      readonly store = new Map<string, string>()
+      constructor(ctx: Context) { super(ctx, 'credentials') }
+      async resolve(ref: string) {
+        const val = this.store.get(String(ref))
+        return val === undefined ? undefined : { value: val, source: 'file' }
+      }
+      async set(ref: string, value: string) { this.store.set(String(ref), value) }
+      async unset(ref: string) { this.store.delete(String(ref)) }
+    }
+    const askedQuestionIds: string[] = []
+    class StubQuestions extends Service {
+      constructor(ctx: Context) { super(ctx, 'userQuestions') }
+      async ask(req: { agent: unknown; questions: any[] }) {
+        for (const q of req.questions) askedQuestionIds.push(q.id)
+        return {
+          answers: req.questions.map((q) => q.id === 'qoder-cloud-agents-pat'
+            ? { id: q.id, selected: [], custom: 'pt-cloud_mode_pat_987654' }
+            : { id: q.id, selected: [] }),
+        }
+      }
+    }
+    class FixtureWorkingDirectory extends Service {
+      constructor(ctx: Context) { super(ctx, 'workingDirectory') }
+      get() { return repo }
+    }
+
+    const ctx = new Context()
+    await ctx.plugin(SessionProjectionRegistry)
+    await ctx.plugin(FixtureWorkingDirectory)
+    await ctx.plugin(SubagentRuntime)
+    await ctx.plugin(Dsh03Agents)
+    await ctx.plugin(StubLlm)
+    await ctx.plugin(StubCredentials)
+    await ctx.plugin(StubQuestions)
+    const fiber = await ctx.plugin(plugin, {
+      tokenEnv: 'QODER_PAT_CLOUDMODE_EMPTY',
+      gitTokenEnv: 'QODER_GIT_TOKEN_UNSET',
+      baseURL: mock.baseURL,
+    })
+    cleanups.push(() => fiber.dispose())
+
+    const adapter = (ctx.get('llm') as unknown as StubLlm).adapter!
+    const chunks = await collect(adapter.stream(options([system, user('u1', 'say hi from cloud')], {
+      sessionId: liveAgent.id as GenerateOptions['sessionId'],
+    })))
+    expect(texts(chunks, 'text')).toEqual(['Authenticated in-turn and completed!'])
+    expect(askedQuestionIds).toEqual(['qoder-cloud-agents-pat'])
+    expect((ctx.get('credentials') as unknown as StubCredentials).store.get('QODER_PAT_CLOUDMODE_EMPTY')).toBe('pt-cloud_mode_pat_987654')
+  })
 })

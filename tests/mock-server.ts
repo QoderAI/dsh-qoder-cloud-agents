@@ -35,6 +35,8 @@ export async function startMockQoder(options: {
   port?: number
   /** Session id returned by POST /sessions (default `sess_1`). */
   sessionId?: string
+  /** Expected PAT token (default `pt-test`). */
+  token?: string
 }) {
   const sid = options.sessionId ?? 'sess_1'
   const requests: RecordedRequest[] = []
@@ -57,7 +59,7 @@ export async function startMockQoder(options: {
       res.writeHead(status, { 'content-type': 'application/json' })
       res.end(JSON.stringify(value))
     }
-    if (req.headers.authorization !== 'Bearer pt-test') {
+    if (req.headers.authorization !== `Bearer ${options.token ?? 'pt-test'}`) {
       json(401, { type: 'error', request_id: 'req_1', error: { type: 'authentication_error', message: 'bad token' } })
       return
     }

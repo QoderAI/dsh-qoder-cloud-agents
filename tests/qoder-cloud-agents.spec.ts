@@ -624,3 +624,228 @@ describe('repository resources (aligned with the Qoder console)', () => {
     expect(mock.requests.map(r => r.path)).toEqual([])
   })
 })
+
+class StubCredentials extends Service {
+  readonly store = new Map<string, string>()
+  constructor(ctx: Context) { super(ctx, 'credentials') }
+  async resolve(ref: string) {
+    const val = this.store.get(String(ref))
+    return val === undefined ? undefined : { value: val, source: 'file' }
+  }
+  async set(ref: string, value: string) {
+    this.store.set(String(ref), value)
+  }
+  async unset(ref: string) {
+    this.store.delete(String(ref))
+  }
+}
+
+class StubConnection extends Service {
+  readonly routes = new Map<string, { methods: readonly string[]; fetch: (req: Request) => Promise<Response> }>()
+  readonly fetch = {
+    register: (route: { path: string; methods: readonly string[]; fetch: (req: Request) => Promise<Response> }) => {
+      this.routes.set(route.path, route)
+      return async () => { this.routes.delete(route.path) }
+    },
+  }
+  constructor(ctx: Context) { super(ctx, 'connection') }
+}
+
+describe('interactive PAT setup, auth API, and region auto-detection', () => {
+  it('extracts PAT tokens from raw paste, .env assignments, export lines, and Bearer headers', () => {
+    expect(plugin.extractPatToken('  pt-abc12345_def67890  ')).toBe('pt-abc12345_def67890')
+    expect(plugin.extractPatToken('QODER_PAT=pt-abc12345_def67890')).toBe('pt-abc12345_def67890')
+    expect(plugin.extractPatToken('export QODER_PAT="pt-abc12345_def67890"')).toBe('pt-abc12345_def67890')
+    expect(plugin.extractPatToken('Bearer pt-abc12345_def67890')).toBe('pt-abc12345_def67890')
+    expect(plugin.patConsoleUrl(plugin.INTL_BASE_URL)).toBe(plugin.INTL_PAT_URL)
+    expect(plugin.patConsoleUrl(plugin.CN_BASE_URL)).toBe(plugin.CN_PAT_URL)
+  })
+
+  it('verifies PAT via /api/qoder-cloud-agents/auth, auto-detects China gateway, clears stale bindings, and persists without restart', async () => {
+    const cnMock = await startMockQoder({
+      token: 'pt-cn_valid_token_12345',
+      environments: [{ id: 'env_cn1', name: 'China Default', config: { type: 'cloud' } }],
+      agents: [{ id: 'agent_cn1', name: 'dsh-qoder-cloud-delegate' }],
+      stream: idleStream,
+    })
+    const intlRejectMock = await startMockQoder({
+      token: 'pt-only_intl_token',
+      environments: [],
+      stream: idleStream,
+    })
+    cleanups.push(cnMock.close, intlRejectMock.close)
+
+    // Route INTL and CN HTTPS gateway URLs to the two local mock servers so both HTTPS validation and region auto-detection run for real.
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input: any, init?: any) => {
+      const rawUrl = typeof input === 'string' ? input : input.url
+      if (rawUrl.startsWith('https://api.github.com/')) {
+        return new Response(JSON.stringify({ permissions: { push: true } }), { status: 200 })
+      }
+      if (rawUrl.startsWith(plugin.INTL_BASE_URL)) {
+        const target = rawUrl.replace(plugin.INTL_BASE_URL, intlRejectMock.baseURL)
+        return realFetch(target, init)
+      }
+      if (rawUrl.startsWith(plugin.CN_BASE_URL)) {
+        const target = rawUrl.replace(plugin.CN_BASE_URL, cnMock.baseURL)
+        return realFetch(target, init)
+      }
+      return realFetch(input, init)
+    })
+
+    const { ctx, provider } = await mountWith(
+      [StubCredentials, StubSettings, StubConnection, StubCommands],
+      {
+        tokenEnv: 'QODER_PAT_TEST_LIVE',
+        gitTokenEnv: 'QODER_GIT_TOKEN_TEST_LIVE',
+        environmentId: 'env_stale_old',
+        agentId: 'agent_stale_old',
+      } as any,
+    )
+    const conn = ctx.get('connection' as never) as unknown as StubConnection
+    const creds = ctx.get('credentials') as unknown as StubCredentials
+    const settings = ctx.get('settings') as unknown as StubSettings
+    const route = conn.routes.get(plugin.AUTH_API_PATH)!
+    expect(route).toBeDefined()
+
+    // 1. Initial GET reports unconfigured and never exposes secrets.
+    const initialRes = await route.fetch(new Request(`http://localhost${plugin.AUTH_API_PATH}`, { method: 'GET' }))
+    const initialJson = await initialRes.json()
+    expect(initialJson).toMatchObject({
+      ok: true,
+      configured: false,
+      gitTokenConfigured: false,
+      baseURL: plugin.INTL_BASE_URL,
+      region: 'intl',
+      patUrls: { intl: plugin.INTL_PAT_URL, cn: plugin.CN_PAT_URL },
+    })
+
+    // 2. Rejects remote non-HTTPS gateway URLs to protect PATs from cleartext transport.
+    const insecureRes = await route.fetch(new Request(`http://localhost${plugin.AUTH_API_PATH}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ token: 'pt-cn_valid_token_12345', baseURL: 'http://evil.example.com/api/v1/cloud' }),
+    }))
+    expect(insecureRes.status).toBe(400)
+    expect((await insecureRes.json()).error).toContain('https://')
+
+    // 3. Rejects invalid PAT with HTTP 401.
+    const badRes = await route.fetch(new Request(`http://localhost${plugin.AUTH_API_PATH}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ token: 'pt-wrong_token_99999' }),
+    }))
+    expect(badRes.status).toBe(401)
+
+    // 4. Accepts CN token even when INTL was selected by default (auto-detects CN), saves PAT + git token, and resets stale env/agent IDs.
+    const okRes = await route.fetch(new Request(`http://localhost${plugin.AUTH_API_PATH}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        token: 'QODER_PAT=pt-cn_valid_token_12345',
+        gitToken: 'ghp_live_git_secret',
+      }),
+    }))
+    expect(okRes.status).toBe(200)
+    const okJson = await okRes.json()
+    expect(okJson).toMatchObject({
+      ok: true,
+      configured: true,
+      gitTokenConfigured: true,
+      persisted: true,
+      gitTokenPersisted: true,
+      baseURL: plugin.CN_BASE_URL,
+      region: 'cn',
+      patConsoleURL: plugin.CN_PAT_URL,
+      environmentCount: 1,
+    })
+    expect(JSON.stringify(okJson)).not.toContain('pt-cn_valid_token_12345')
+    expect(creds.store.get('QODER_PAT_TEST_LIVE')).toBe('pt-cn_valid_token_12345')
+    expect(creds.store.get('QODER_GIT_TOKEN_TEST_LIVE')).toBe('ghp_live_git_secret')
+    expect(settings.writes).toEqual([
+      {
+        ns: 'qoder-cloud-agents',
+        ops: [
+          { op: 'unset', path: ['environmentId'] },
+          { op: 'unset', path: ['agentId'] },
+        ],
+      },
+      {
+        ns: 'qoder-cloud-agents',
+        ops: [{ op: 'set', path: ['baseURL'], value: plugin.CN_BASE_URL }],
+      },
+    ])
+
+    // 5. Immediately runs a delegation on the auto-detected CN gateway with the freshly configured PAT (zero restart).
+    const runResult = await (await start(provider, plain, 'hello cn cloud')).result
+    expect(runResult.stopReason).toBe('completed')
+    expect(cnMock.requests.find(r => r.method === 'POST' && r.path === '/sessions')!.body).toMatchObject({
+      environment_id: 'env_cn1',
+      agent: 'agent_cn1',
+    })
+
+    // 6. Slash commands `/qoder-cloud-agents login` and `/qoder-cloud-agents logout` work seamlessly.
+    const command = (ctx as any).commands.definitions[0]
+    const loginOut = await command.handler({ rawInput: ' login cn', signal: new AbortController().signal, agent: {}, attachments: [] })
+    expect(loginOut.kind).toBe('success')
+    expect(loginOut.text).toContain(plugin.CN_PAT_URL)
+
+    const clearRes = await route.fetch(new Request(`http://localhost${plugin.AUTH_API_PATH}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action: 'clear', clearGitToken: true }),
+    }))
+    expect((await clearRes.json()).configured).toBe(false)
+    expect(creds.store.size).toBe(0)
+  })
+
+  it('prompts for QODER_PAT via userQuestions when missing and continues the delegation seamlessly', async () => {
+    const mock = await startMockQoder({
+      token: 'pt-prompted_pat_123456',
+      environments: [{ id: 'env_1', name: 'Default', config: { type: 'cloud' } }],
+      agents: [{ id: 'agent_1', name: 'dsh-qoder-cloud-delegate' }],
+      stream: idleStream,
+    })
+    cleanups.push(mock.close)
+
+    const Questions = stubQuestions((questions) => ({
+      answers: questions.map((q) => q.id === 'qoder-cloud-agents-pat'
+        ? { id: q.id, selected: [], custom: 'pt-prompted_pat_123456' }
+        : { id: q.id, selected: [] }),
+    }))
+    const { ctx, provider } = await mountWith(
+      [Questions, StubCredentials, StubCommands],
+      { tokenEnv: 'QODER_PAT_PROMPT_TEST', baseURL: mock.baseURL },
+    )
+
+    const result = await (await start(provider, plain, 'run after pat prompt')).result
+    expect(result.stopReason).toBe('completed')
+    const asked = (ctx as any).userQuestions.asked
+    expect(asked).toHaveLength(1)
+    expect(asked[0][0].id).toBe('qoder-cloud-agents-pat')
+    expect(asked[0][0].detail).toContain(plugin.INTL_PAT_URL)
+    expect((ctx.get('credentials') as unknown as StubCredentials).store.get('QODER_PAT_PROMPT_TEST')).toBe('pt-prompted_pat_123456')
+
+    // Second delegation reuses saved credential without prompting again, and `/qoder-cloud-agents auth` can rotate it.
+    const second = await (await start(provider, plain, 'second task')).result
+    expect(second.stopReason).toBe('completed')
+    expect(asked).toHaveLength(1)
+
+    const command = (ctx as any).commands.definitions[0]
+    const authCmd = await command.handler({
+      rawInput: ` auth pt-prompted_pat_123456 ${mock.baseURL}`,
+      signal: new AbortController().signal,
+      agent: {},
+      attachments: [],
+    })
+    expect(authCmd.kind).toBe('success')
+    expect(authCmd.text).toContain('Connected to Qoder Cloud')
+    const logoutCmd = await command.handler({
+      rawInput: ' logout',
+      signal: new AbortController().signal,
+      agent: {},
+      attachments: [],
+    })
+    expect(logoutCmd.kind).toBe('success')
+    expect((ctx.get('credentials') as unknown as StubCredentials).store.has('QODER_PAT_PROMPT_TEST')).toBe(false)
+  })
+})

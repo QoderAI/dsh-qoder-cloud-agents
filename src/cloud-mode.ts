@@ -52,7 +52,7 @@ export interface CloudTurnContext {
 }
 
 export interface CloudModeOptions {
-  readonly client: () => Promise<QoderCloudClient | string>
+  readonly client: (asker?: Asker | undefined, signal?: AbortSignal) => Promise<QoderCloudClient | string>
   readonly resolver: TargetResolver
   /** Session cwd and answerer for a dsh session id. */
   readonly turnContext: (sessionId: string | undefined) => CloudTurnContext
@@ -220,10 +220,18 @@ export class QoderCloudAdapter extends LlmAdapter {
     if (input.trim().length === 0) {
       throw new LlmError('Cloud mode received no user text to send', 'EMPTY_REQUEST')
     }
-    const client = await this.options.client()
+    const sessionKey = options.sessionId as string | undefined
+    const turnCtx = this.options.turnContext(sessionKey)
+    let client: QoderCloudClient | string
+    try {
+      client = await this.options.client(turnCtx.asker, signal)
+    } catch (error: unknown) {
+      if (signal.aborted) throw error
+      const msg = error instanceof Error ? error.message : String(error)
+      throw new LlmError(`Qoder Cloud: ${msg}`, 'AUTH', { cause: error })
+    }
     if (typeof client === 'string') throw new LlmError(`Qoder Cloud: ${client}`, 'AUTH')
 
-    const sessionKey = options.sessionId as string | undefined
     const cached = sessionKey === undefined ? undefined : this.remoteByDshSession.get(sessionKey)
     let remoteSessionId = replay?.remoteSessionId ?? cached?.id
     let pendingPreamble = replay === undefined ? cached?.preamble : undefined
