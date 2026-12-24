@@ -26,10 +26,21 @@ export interface StreamContext {
   readonly connection: number
 }
 
+export interface MockModelEntry {
+  id: string
+  display_name?: string
+  is_enabled?: boolean
+  is_default?: boolean
+}
+
 /** Scriptable stand-in for the Qoder Cloud Agents gateway. */
 export async function startMockQoder(options: {
   environments?: { id: string; name: string; archived_at?: string | null; config?: { type: string } }[]
-  agents?: { id: string; name: string }[]
+  agents?: { id: string; name: string; model?: unknown }[]
+  /** When set, `GET /models` serves this list and `POST /agents` enforces enabled catalog membership. */
+  models?: MockModelEntry[]
+  /** Extra model IDs rejected by `POST /agents` with 400 `invalid_request_error` even if listed in `models`. */
+  rejectAgentModels?: string[]
   stream: Script
   /** Fixed port for standalone use; default picks a free one. */
   port?: number
@@ -65,8 +76,38 @@ export async function startMockQoder(options: {
     }
     if (req.method === 'GET' && path === '/environments') return json(200, { data: options.environments ?? [] })
     if (req.method === 'POST' && path === '/environments') return json(200, { id: 'env_new', name: body.name })
+    if (req.method === 'GET' && path === '/models' && options.models !== undefined) return json(200, { data: options.models })
     if (req.method === 'GET' && path === '/agents') return json(200, { data: options.agents ?? [] })
-    if (req.method === 'POST' && path === '/agents') return json(200, { id: 'agent_new', name: body.name, version: 1 })
+    if (req.method === 'POST' && path === '/agents') {
+      if (options.rejectAgentModels?.includes(body.model)) {
+        json(400, {
+          type: 'error',
+          request_id: 'req_model_rejected',
+          error: { type: 'invalid_request_error', message: "Field 'model' must reference an available model." },
+        })
+        return
+      }
+      if (options.models !== undefined) {
+        const matched = options.models.find(item => item.id === body.model)
+        if (matched === undefined) {
+          json(400, {
+            type: 'error',
+            request_id: 'req_model_missing',
+            error: { type: 'invalid_request_error', message: "Field 'model' must reference an available model." },
+          })
+          return
+        }
+        if (matched.is_enabled === false) {
+          json(400, {
+            type: 'error',
+            request_id: 'req_model_disabled',
+            error: { type: 'invalid_request_error', message: "Field 'model' must reference an enabled model." },
+          })
+          return
+        }
+      }
+      return json(200, { id: 'agent_new', name: body.name, model: body.model, version: 1 })
+    }
     if (req.method === 'POST' && path === '/sessions') {
       sessionStatus = 'idle'
       return json(200, { id: sid, status: sessionStatus })

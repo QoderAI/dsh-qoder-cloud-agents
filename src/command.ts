@@ -28,6 +28,7 @@ import {
 import type { QoderCloudClient } from './client.ts'
 import {
   describeEnvironment,
+  formatAgentModel,
   matchByIdOrName,
   type Selection,
   type TargetResolver,
@@ -307,7 +308,10 @@ async function listAgents(deps: CommandDeps, signal: AbortSignal): Promise<Comma
   const client = await clientOrError(deps)
   const current = deps.configured().agentId
   const agents = (await client.listAgents(signal)).data.filter(agent => !agent.archived_at)
-  const rows = agents.map(agent => `${agent.id === current ? '*' : ' '} ${agent.id}  ${agent.name}${typeof agent.model === 'string' ? `  (model ${agent.model})` : ''}`)
+  const rows = agents.map((agent) => {
+    const modelText = formatAgentModel(agent.model)
+    return `${agent.id === current ? '*' : ' '} ${agent.id}  ${agent.name}${modelText === undefined ? '' : `  (model ${modelText})`}`
+  })
   return {
     kind: 'success',
     text: ['Agents (* = current):', ...rows, '', `Use one with /qoder-cloud-agents agent <id>, or /qoder-cloud-agents agent new for "${deps.managedAgentName}"`].join('\n'),

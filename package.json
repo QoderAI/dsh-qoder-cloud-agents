@@ -9,7 +9,7 @@
   "bugs": {
     "url": "https://github.com/QoderAI/dsh-qoder-cloud-agents/issues"
   },
-  "version": "0.1.1",
+  "version": "0.1.2",
   "type": "module",
   "main": "lib/index.js",
   "types": "lib/types/index.d.ts",

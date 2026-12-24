@@ -1022,3 +1022,108 @@ describe('interactive PAT setup, auth API, and region auto-detection', () => {
     expect(createdBodies[1]).toMatchObject({ environment_id: 'env_b1', agent: 'agent_b1' })
   })
 })
+
+describe('managed agent model resolution against /models', () => {
+  it('falls back to auto when ultimate is absent or disabled in the account catalog', async () => {
+    const mock = await startMockQoder({
+      environments: [{ id: 'env_cn', name: 'Default', config: { type: 'cloud' } }],
+      models: [
+        { id: 'ultimate', display_name: 'Ultimate', is_enabled: false },
+        { id: 'auto', display_name: 'Auto', is_enabled: true },
+        { id: 'qmodel_latest', display_name: 'Qwen4-Max', is_enabled: true },
+      ],
+      stream: idleStream,
+    })
+    cleanups.push(mock.close)
+    const { provider } = await mountWith([], { token: 'pt-test', baseURL: mock.baseURL })
+    const result = await (await start(provider, plain, 'run on cn catalog')).result
+    expect(result.stopReason).toBe('completed')
+    const createdAgent = mock.requests.find(r => r.method === 'POST' && r.path === '/agents')!.body
+    expect(createdAgent).toMatchObject({
+      name: 'dsh-qoder-cloud-delegate',
+      model: 'auto',
+    })
+  })
+
+  it('selects an enabled enterprise mode-* model by display_name and skips confidential tiers by default', async () => {
+    const mock = await startMockQoder({
+      environments: [{ id: 'env_ent', name: 'Enterprise', config: { type: 'cloud' } }],
+      models: [
+        { id: 'mode-ultra', display_name: '旗舰（Ultra）', is_enabled: false },
+        { id: 'mode-confidential', display_name: '机密（Confidential）', is_enabled: true },
+        { id: 'mode-pro', display_name: '高级（Pro）', is_enabled: true },
+        { id: 'mode-std', display_name: '基础（Standard）', is_enabled: true },
+      ],
+      stream: idleStream,
+    })
+    cleanups.push(mock.close)
+    const { provider } = await mountWith([], { token: 'pt-test', baseURL: mock.baseURL })
+    const result = await (await start(provider, plain, 'enterprise run')).result
+    expect(result.stopReason).toBe('completed')
+    const createdAgent = mock.requests.find(r => r.method === 'POST' && r.path === '/agents')!.body
+    expect(createdAgent.model).toBe('mode-pro')
+
+    // When only non-tier models exist alongside a confidential one, picks the first non-confidential enabled model.
+    expect(plugin.selectAgentModels([
+      { id: 'mode-conf', display_name: '机密（Confidential）', is_enabled: true },
+      { id: 'mode-qwen', display_name: 'Qwen4-Max', is_enabled: true },
+    ])[0]).toBe('mode-qwen')
+  })
+
+  it('retries POST /agents with the next candidate if the server rejects the first automatic model choice', async () => {
+    const mock = await startMockQoder({
+      environments: [{ id: 'env_1', name: 'Default', config: { type: 'cloud' } }],
+      models: [
+        { id: 'ultimate', display_name: 'Ultimate', is_enabled: true },
+        { id: 'auto', display_name: 'Auto', is_enabled: true },
+      ],
+      rejectAgentModels: ['ultimate'],
+      stream: idleStream,
+    })
+    cleanups.push(mock.close)
+    const { provider } = await mountWith([], { token: 'pt-test', baseURL: mock.baseURL })
+    const result = await (await start(provider, plain, 'fallback on post rejection')).result
+    expect(result.stopReason).toBe('completed')
+    const agentAttempts = mock.requests.filter(r => r.method === 'POST' && r.path === '/agents').map(r => r.body.model)
+    expect(agentAttempts).toEqual(['ultimate', 'auto'])
+  })
+
+  it('matches an explicit model config by display_name and reports available models when unavailable', async () => {
+    const catalog = [
+      { id: 'auto', display_name: 'Auto', is_enabled: true },
+      { id: 'qmodel_latest', display_name: 'Qwen4-Max', is_enabled: true },
+    ]
+    const mock = await startMockQoder({
+      environments: [{ id: 'env_1', name: 'Default', config: { type: 'cloud' } }],
+      models: catalog,
+      stream: idleStream,
+    })
+    cleanups.push(mock.close)
+
+    const matched = await mountWith([], { token: 'pt-test', baseURL: mock.baseURL, model: 'Qwen4-Max' })
+    await (await start(matched.provider, plain, 'explicit display name')).result
+    expect(mock.requests.find(r => r.method === 'POST' && r.path === '/agents')!.body.model).toBe('qmodel_latest')
+
+    const missing = await mountWith([], { token: 'pt-test', baseURL: mock.baseURL, model: 'nonexistent-model' })
+    await expect(start(missing.provider, plain, 'bad explicit model')).rejects.toThrow(
+      'configured model "nonexistent-model" is not available for this Qoder Cloud account (available: auto (Auto), qmodel_latest (Qwen4-Max))',
+    )
+
+    // Still allows picking an existing agent interactively even when explicit `model` is unavailable.
+    const mockWithExisting = await startMockQoder({
+      environments: [{ id: 'env_1', name: 'Default', config: { type: 'cloud' } }],
+      agents: [{ id: 'agent_team', name: 'Team Agent', model: { id: 'qmodel_latest', effort: 'high' } }],
+      models: catalog,
+      stream: idleStream,
+    })
+    cleanups.push(mockWithExisting.close)
+    const Questions = stubQuestions(questions => ({
+      answers: questions.map(q => ({ id: q.id, selected: ['Team Agent · agent_team'] })),
+    }))
+    const interactive = await mountWith([Questions], { token: 'pt-test', baseURL: mockWithExisting.baseURL, model: 'nonexistent-model' })
+    const interactiveResult = await (await start(interactive.provider, plain, 'pick existing')).result
+    expect(interactiveResult.stopReason).toBe('completed')
+    const agentQuestion = (interactive.ctx as any).userQuestions.asked[0][0]
+    expect(agentQuestion.options[1]).toEqual({ label: 'Team Agent · agent_team', description: 'model qmodel_latest (high)' })
+  })
+})

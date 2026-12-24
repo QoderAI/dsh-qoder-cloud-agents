@@ -585,4 +585,48 @@ describe('dsh 0.3 host integration (agents.get & agent-preset/selected)', () => 
       }))),
     ).rejects.toThrow('credentials or gateway changed since this conversation started')
   })
+
+  it('provisions the managed agent with an available catalog model in Cloud Mode when ultimate is unavailable', async () => {
+    stubGitHub()
+    const mock = await startMockQoder({
+      environments: [{ id: 'env_cn', name: 'Default', config: { type: 'cloud' } }],
+      models: [
+        { id: 'mode-8c1e23a59a97435baf5fb5acd977e18e', display_name: '基础（Standard）', is_enabled: true },
+        { id: 'mode-d98246c0ef8840b399161f798f5831b1', display_name: '旗舰（Ultra）', is_enabled: true },
+      ],
+      stream: async (s) => {
+        s.emit({ type: 'agent.message', content: [{ type: 'text', text: 'Cloud mode ready.' }] })
+        s.emit({ type: 'session.status_idle', stop_reason: { type: 'end_turn' } })
+      },
+    })
+    cleanups.push(mock.close)
+
+    const resolver = new TargetResolver({
+      configured: () => ({}),
+      agentName: 'dsh-qoder-cloud-delegate',
+      system: '',
+      entryId: 'qoder-cloud-agents',
+      persist: async () => true,
+    })
+    const adapter = new QoderCloudAdapter({
+      client: async () => new QoderCloudClient({ baseURL: mock.baseURL, token: 'pt-test' }),
+      resolver,
+      turnContext: () => ({ cwd: repo, asker: undefined }),
+      repository: 'none',
+      gitToken: async () => undefined,
+      gitTokenEnv: 'QODER_GIT_TOKEN',
+      gitUsername: undefined,
+      branchPrefix: 'qoder-cloud-agents/',
+      toolConfirmation: 'allow',
+      environmentVariables: {},
+    })
+
+    const chunks = await collect(adapter.stream(options([system, user('u1', 'check workspace')])))
+    expect(texts(chunks, 'text')).toEqual(['Cloud mode ready.'])
+    const createdAgent = mock.requests.find(r => r.method === 'POST' && r.path === '/agents')!.body
+    expect(createdAgent).toMatchObject({
+      name: 'dsh-qoder-cloud-delegate',
+      model: 'mode-d98246c0ef8840b399161f798f5831b1',
+    })
+  })
 })

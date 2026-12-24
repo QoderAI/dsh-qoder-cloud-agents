@@ -354,7 +354,7 @@ export class QoderCloudAdapter extends LlmAdapter {
     try {
       target = await options.resolver.resolve(client, context.asker, signal)
     } catch (error: unknown) {
-      throw toLlmError(error, 'Qoder Cloud environment selection')
+      throw toLlmError(error, 'Qoder Cloud environment / agent selection')
     }
     let session
     try {
