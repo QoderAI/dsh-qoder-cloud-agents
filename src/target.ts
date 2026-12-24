@@ -14,14 +14,27 @@
 import type { AskUserQuestionAnswer, AskUserQuestionItem } from '@deepseek-ai/dsh-user-questions'
 import {
   AGENT_TOOLSET,
+  QoderCloudError,
   type AgentView,
   type CreateSessionRequest,
   type EnvironmentView,
+  type ModelView,
   type QoderCloudClient,
 } from './client.ts'
 
 /** Name of the environment created when the account has no managed-cloud one. */
 export const DEFAULT_ENVIRONMENT_NAME = 'dsh-default'
+
+/** Preferred model ID when `model` is not explicitly configured and `ultimate` is available. */
+export const DEFAULT_AGENT_MODEL = 'ultimate'
+
+const PREFERRED_MODEL_IDS = [DEFAULT_AGENT_MODEL, 'auto', 'performance', 'standard', 'fast', 'efficient'] as const
+const PREFERRED_DISPLAY_PATTERNS: readonly RegExp[] = [
+  /\b(?:ultimate|ultra)\b|旗舰/i,
+  /\bauto\b|自动/i,
+  /\b(?:pro|performance)\b|高级/i,
+  /\bstandard\b|基础/i,
+]
 
 const ENVIRONMENT_QUESTION = 'qoder-cloud-agents-environment'
 const AGENT_QUESTION = 'qoder-cloud-agents-agent'
@@ -45,7 +58,8 @@ export interface TargetResolverOptions {
   /** Current explicit config (volatile: reflects saved choices live). */
   readonly configured: () => Selection
   readonly agentName: string
-  readonly model: string
+  /** Explicit model configured by the user; unset picks an available model from `/models`. */
+  readonly model?: string | undefined
   readonly system: string
   /** Profile entry id, for configuration snippets in errors. */
   readonly entryId: string
@@ -95,6 +109,81 @@ export function describeEnvironment(env: EnvironmentView): string {
 
 const environmentLabel = (env: EnvironmentView): string => `${env.name} · ${env.id}`
 const agentLabel = (agent: AgentView): string => `${agent.name} · ${agent.id}`
+
+/** Human-readable model summary from an `AgentView.model` string or `{id, effort}` object. */
+export function formatAgentModel(model: unknown): string | undefined {
+  if (typeof model === 'string' && model.length > 0) return model
+  if (typeof model === 'object' && model !== null && typeof (model as { id?: unknown }).id === 'string') {
+    const { id, effort } = model as { id: string; effort?: unknown }
+    if (id.length > 0) return typeof effort === 'string' && effort.length > 0 ? `${id} (${effort})` : id
+  }
+  return undefined
+}
+
+function matchCatalogModel(enabled: readonly ModelView[], requested: string): ModelView | undefined {
+  const needle = requested.trim()
+  const lower = needle.toLowerCase()
+  return enabled.find(item => item.id === needle)
+    ?? enabled.find(item => item.id.toLowerCase() === lower)
+    ?? enabled.find(item => item.display_name?.trim() === needle)
+    ?? enabled.find(item => item.display_name?.trim().toLowerCase() === lower)
+}
+
+/**
+ * Order candidate model IDs for creating the plugin-managed agent against the
+ * account's live `/models` catalog.
+ *
+ * - When `requested` is explicitly configured, match it against enabled catalog
+ *   entries (by `id` or `display_name`) or fail with the account's available list.
+ * - When `requested` is omitted, prefer `ultimate`, server `is_default`, `auto`
+ *   and standard tier IDs, opaque `mode-*` tier display names (`旗舰` / `Auto` /
+ *   `高级` / `基础`), and finally the first enabled general model.
+ * - When `models` is empty (e.g. a gateway without `/models`), fall back to
+ *   `requested` or `[ultimate, auto]`.
+ */
+export function selectAgentModels(models: readonly ModelView[], requested?: string | undefined): readonly string[] {
+  const trimmed = requested?.trim()
+  const explicit = trimmed !== undefined && trimmed.length > 0 ? trimmed : undefined
+  const valid = models.filter(item => typeof item.id === 'string' && item.id.trim().length > 0)
+  if (valid.length === 0) {
+    return explicit !== undefined ? [explicit] : [DEFAULT_AGENT_MODEL, 'auto']
+  }
+  const enabled = valid.filter(item => item.is_enabled !== false)
+  if (enabled.length === 0) {
+    throw new Error('qoder-cloud-agents: no enabled models are available for this Qoder Cloud account')
+  }
+  if (explicit !== undefined) {
+    const matched = matchCatalogModel(enabled, explicit)
+    if (matched !== undefined) return [matched.id]
+    const preview = enabled
+      .slice(0, 8)
+      .map(item => item.display_name && item.display_name !== item.id ? `${item.id} (${item.display_name})` : item.id)
+      .join(', ')
+    const more = enabled.length > 8 ? `, … (${enabled.length} total)` : ''
+    throw new Error(
+      `qoder-cloud-agents: configured model "${explicit}" is not available for this Qoder Cloud account `
+      + `(available: ${preview}${more}). Remove "model" from the plugin config to select automatically, or choose an available model id.`,
+    )
+  }
+
+  const candidates: string[] = []
+  const push = (item: ModelView | undefined): void => {
+    if (item !== undefined && !candidates.includes(item.id)) candidates.push(item.id)
+  }
+  push(enabled.find(item => item.id === DEFAULT_AGENT_MODEL))
+  push(enabled.find(item => item.is_default === true))
+  for (const id of PREFERRED_MODEL_IDS) {
+    push(enabled.find(item => item.id === id))
+  }
+  for (const pattern of PREFERRED_DISPLAY_PATTERNS) {
+    push(enabled.find(item => pattern.test(item.display_name ?? '')))
+  }
+  for (const item of enabled) {
+    if (!/confidential|机密/i.test(item.display_name ?? '')) push(item)
+  }
+  for (const item of enabled) push(item)
+  return candidates
+}
 
 /**
  * Match free text (an id or an exact, unique name) against items.
@@ -207,7 +296,15 @@ export class TargetResolver {
         ],
       })
     }
+    let preloadedModels: readonly ModelView[] | undefined
+    let previewModel = options.model ?? DEFAULT_AGENT_MODEL
     if (agentPlan?.kind === 'ask') {
+      preloadedModels = await this.fetchAvailableModels(client, signal)
+      try {
+        previewModel = selectAgentModels(preloadedModels, options.model)[0] ?? previewModel
+      } catch {
+        // Defer any invalid explicit `model` error until the user chooses to create the managed agent.
+      }
       questions.push({
         id: AGENT_QUESTION,
         header: 'Qoder Cloud',
@@ -215,8 +312,11 @@ export class TargetResolver {
         detail: 'The agent sets the cloud model, system prompt and tools. '
           + 'The choice is saved to this profile; change it later with `/qoder-cloud-agents agent`.',
         options: [
-          { label: `Create "${options.agentName}"`, description: `model ${options.model} · built-in sandbox toolset` },
-          ...agentPlan.candidates.map(agent => ({ label: agentLabel(agent), ...typeof agent.model === 'string' ? { description: `model ${agent.model}` } : {} })),
+          { label: `Create "${options.agentName}"`, description: `model ${previewModel} · built-in sandbox toolset` },
+          ...agentPlan.candidates.map((agent) => {
+            const modelText = formatAgentModel(agent.model)
+            return { label: agentLabel(agent), ...(modelText === undefined ? {} : { description: `model ${modelText}` }) }
+          }),
         ],
       })
     }
@@ -251,7 +351,8 @@ export class TargetResolver {
     }
     let resolvedAgent = agentId
     if (agentPlan !== undefined) {
-      const agent = await this.applyAgent(client, answer === undefined && agentPlan.kind === 'ask' ? { kind: 'create' } : agentPlan, answer, signal)
+      const effectivePlan = answer === undefined && agentPlan.kind === 'ask' ? { kind: 'create' as const } : agentPlan
+      const agent = await this.applyAgent(client, effectivePlan, answer, signal, preloadedModels)
       resolvedAgent = agent.id
       chosen.agentId = agent.id
       notes.push(`Agent: ${agent.name} (${agent.id})${agentPlan.kind === 'use' ? ` — ${agentPlan.why}` : ''}`)
@@ -311,6 +412,7 @@ export class TargetResolver {
     plan: AgentPlan,
     answer: AskUserQuestionAnswer | undefined,
     signal: AbortSignal,
+    preloadedModels?: readonly ModelView[],
   ): Promise<AgentView> {
     if (plan.kind === 'use') return plan.agent
     if (plan.kind === 'ask') {
@@ -326,20 +428,55 @@ export class TargetResolver {
       }
       if (label === undefined) throw new SelectionRequiredError('qoder-cloud-agents: no Qoder Cloud agent was chosen')
     }
-    return this.createManagedAgent(client, signal)
+    return this.createManagedAgent(client, signal, preloadedModels)
   }
 
-  /** Create (or reuse) the plugin-managed agent. */
-  async createManagedAgent(client: QoderCloudClient, signal: AbortSignal): Promise<AgentView> {
+  private async fetchAvailableModels(client: QoderCloudClient, signal: AbortSignal): Promise<readonly ModelView[]> {
+    try {
+      return (await client.listModels(signal)).data
+    } catch (error: unknown) {
+      signal.throwIfAborted()
+      if (error instanceof QoderCloudError && (error.status === 401 || error.status === 403)) {
+        throw error
+      }
+      // Degrade gracefully when a mock gateway or older proxy does not expose GET /models.
+      return []
+    }
+  }
+
+  /** Create (or reuse) the plugin-managed agent, resolving an available model from `/models`. */
+  async createManagedAgent(
+    client: QoderCloudClient,
+    signal: AbortSignal,
+    preloadedModels?: readonly ModelView[],
+  ): Promise<AgentView> {
     const existing = active((await client.listAgents(signal)).data).find(agent => agent.name === this.options.agentName)
     if (existing !== undefined) return existing
-    return client.createAgent({
-      name: this.options.agentName,
-      model: this.options.model,
-      system: this.options.system,
-      description: 'Managed by the DeepSeek Harness dsh-qoder-cloud-agents plugin',
-      tools: [{ type: AGENT_TOOLSET }],
-    }, signal)
+    const models = preloadedModels ?? await this.fetchAvailableModels(client, signal)
+    const candidates = selectAgentModels(models, this.options.model)
+    let lastError: unknown
+    for (let index = 0; index < candidates.length; index++) {
+      const candidate = candidates[index]!
+      try {
+        return await client.createAgent({
+          name: this.options.agentName,
+          model: candidate,
+          system: this.options.system,
+          description: 'Managed by the DeepSeek Harness dsh-qoder-cloud-agents plugin',
+          tools: [{ type: AGENT_TOOLSET }],
+        }, signal)
+      } catch (error: unknown) {
+        lastError = error
+        const isModelRejection = error instanceof QoderCloudError
+          && error.status === 400
+          && error.errorType === 'invalid_request_error'
+          && /\bmodel\b/i.test(error.message)
+        if (!isModelRejection || this.options.model !== undefined || index + 1 >= candidates.length) {
+          throw error
+        }
+      }
+    }
+    throw lastError instanceof Error ? lastError : new Error('qoder-cloud-agents: failed to create managed agent')
   }
 }
 

@@ -46,7 +46,7 @@ export {
 } from './auth.ts'
 export { QoderCloudClient, QoderCloudError } from './client.ts'
 export { detectRepository, httpsRemote } from './git.ts'
-export { SelectionRequiredError } from './target.ts'
+export { DEFAULT_AGENT_MODEL, SelectionRequiredError, selectAgentModels } from './target.ts'
 export { CLOUD_MODEL, CLOUD_PRESET_ID, CLOUD_PROVIDER, QoderCloudAdapter } from './cloud-mode.ts'
 
 export const name = 'qoder-cloud-agents'
@@ -77,7 +77,7 @@ export interface Config {
   agentId?: Volatile<string | undefined> | string
   /** Name of the plugin-managed cloud agent. */
   agentName?: string
-  /** Model of the plugin-managed cloud agent (default `ultimate`). */
+  /** Model of the plugin-managed cloud agent (unset: pick an available model from `/models`, preferring `ultimate` then `auto`). */
   model?: string
   /** System prompt of the plugin-managed cloud agent. */
   system?: string
@@ -113,7 +113,7 @@ export const Config: z<Config> = z.object({
   token: z.string().role('secret').volatile(),
   agentId: z.string().min(1).volatile(),
   agentName: z.string().min(1).default(DEFAULT_AGENT_NAME),
-  model: z.string().min(1).default('ultimate'),
+  model: z.string().min(1),
   system: z.string().default(DEFAULT_SYSTEM),
   environmentId: z.string().min(1).volatile(),
   repository: z.union(['auto', 'none'] as const).default('auto'),
@@ -128,8 +128,8 @@ export const Config: z<Config> = z.object({
 }) as z<Config>
 
 /** Config after Cordis applied the schema defaults. */
-type ResolvedConfig = Required<Omit<Config, 'baseURL' | 'token' | 'agentId' | 'environmentId' | 'gitUsername'>>
-  & Pick<Config, 'baseURL' | 'token' | 'agentId' | 'environmentId' | 'gitUsername'>
+type ResolvedConfig = Required<Omit<Config, 'baseURL' | 'token' | 'agentId' | 'model' | 'environmentId' | 'gitUsername'>>
+  & Pick<Config, 'baseURL' | 'token' | 'agentId' | 'model' | 'environmentId' | 'gitUsername'>
 
 /** Read a volatile field whether Cordis wrapped it or a caller passed a plain value. */
 function live(value: Volatile<string | undefined> | string | undefined): string | undefined {
